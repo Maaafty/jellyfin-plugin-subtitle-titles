@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Common.Api;
@@ -10,6 +11,7 @@ using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -267,6 +269,60 @@ public sealed class PreviewController(
         }
     }
 
+    [HttpGet("Live")]
+    public ScanProgressHub.Snapshot GetLive() => ScanProgressHub.GetSnapshot();
+
+    /// <summary>
+    /// 基于 Server-Sent Events（SSE）的零轮询实时事件流：连上即推送当前快照，后续每当切换影片、
+    /// 切换轨道或产出新结果时立即推送，无变化不刷请求。
+    /// </summary>
+    [HttpGet("Events")]
+    public async Task StreamEvents(CancellationToken ct)
+    {
+        Response.StatusCode = StatusCodes.Status200OK;
+        Response.Headers.ContentType = "text/event-stream; charset=utf-8";
+        Response.Headers.CacheControl = "no-cache, no-store";
+        Response.Headers["X-Accel-Buffering"] = "no";
+
+        var (subId, reader, initial) = ScanProgressHub.Subscribe();
+        try
+        {
+            await WriteSseAsync("snapshot", initial, ct).ConfigureAwait(false);
+            while (!ct.IsCancellationRequested)
+            {
+                using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                pingCts.CancelAfter(TimeSpan.FromSeconds(20));
+                bool ready;
+                try
+                {
+                    ready = await reader.WaitToReadAsync(pingCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await Response.Body.WriteAsync(": ping\n\n"u8.ToArray(), ct).ConfigureAwait(false);
+                    await Response.Body.FlushAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+                if (!ready) break;
+                while (reader.TryRead(out var ev))
+                    await WriteSseAsync("update", ev, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            ScanProgressHub.Unsubscribe(subId);
+        }
+    }
+
+    private async Task WriteSseAsync<T>(string eventName, T payload, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(payload);
+        var bytes = Encoding.UTF8.GetBytes($"event: {eventName}\ndata: {json}\n\n");
+        await Response.Body.WriteAsync(bytes, ct).ConfigureAwait(false);
+        await Response.Body.FlushAsync(ct).ConfigureAwait(false);
+    }
+
     [HttpGet("{sourceId:guid}")]
     public async Task<ActionResult<Subtitle[]>> GetTracks(Guid sourceId, CancellationToken ct)
     {
@@ -332,10 +388,29 @@ public sealed class PreviewController(
         if (source?.Path is not { } path || !DiscVolume.IsDisc(path)) return NotFound();
         var store = new DiscEditionStore(paths.DataPath);
         var log = loggerFactory.CreateLogger<DiscScanTask>();
+        var poster = item is Video { PrimaryVersionId: { } primaryId } ? library.GetItemById(primaryId) ?? item : item;
+        Guid? imageId = poster.HasImage(ImageType.Primary) ? poster.Id : null;
+        var fileName = Path.GetFileName(path);
+        ScanProgressHub.ItemStarted("disc", poster.Id, sourceId, imageId, item.Name, fileName, 0, 0, 1, "discProbe");
+        string? bestDv = null;
+        string discState = "no-dv";
         await ScanCoordinator.WithDiscLockAsync(sourceId, () =>
             store.Scan(encoder.ProbePath, path, sourceId, (playlist, status, profile, layer) =>
+            {
                 log.LogInformation("Blu-ray single scan: {Title} [{File}, source {SourceId}, {Playlist}] – {Status}, Dolby Vision profile {Profile} ({Layer})",
-                    item.Name, Path.GetFileName(path), sourceId, playlist, status, profile, layer ?? "—"), ct), ct).ConfigureAwait(false);
+                    item.Name, fileName, sourceId, playlist, status, profile, layer ?? "—");
+                if (status == "confirmed")
+                {
+                    discState = "dv";
+                    bestDv = profile is int pf ? (string.IsNullOrEmpty(layer) ? $"DV P{pf}" : $"DV P{pf} {layer}") : "DV";
+                }
+                else if (status == "failed" && discState != "dv") discState = "failed";
+                else if (status == "unknown" && discState == "no-dv") discState = "unknown";
+                ScanProgressHub.TrackDone("disc", poster.Id, sourceId, item.Name, fileName, null, 0, 0, "BD",
+                    bestDv ?? (status == "no-enhancement-layer" ? "无杜比视界增强层" : status), null, status, detail: playlist);
+            }, ct), ct).ConfigureAwait(false);
+        ScanProgressHub.ItemDone("disc", poster.Id, sourceId, imageId, item.Name, fileName, 1, 1,
+            discState: discState, dolbyVisionLabel: bestDv);
         return await store.Describe(path, sourceId, ct).ConfigureAwait(false);
     }
 

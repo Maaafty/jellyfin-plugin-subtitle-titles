@@ -310,4 +310,35 @@ public sealed class SubtitleRulesTests
         Assert.Throws<InvalidDataException>(() =>
             DiscSubtitleProbe.Parse(ffprobeJson, "[bluray @ 0x1234] selected 00001.mpls\n", rows));
     }
+
+    [Fact]
+    public async Task ScanProgressHubBroadcastsItemAndTrackEventsInOrder()
+    {
+        var (subId, reader, _) = ScanProgressHub.Subscribe();
+        try
+        {
+            var posterId = Guid.NewGuid();
+            var sourceId = Guid.NewGuid();
+            ScanProgressHub.ScanStarted("subtitle", 3);
+            ScanProgressHub.ItemStarted("subtitle", posterId, sourceId, posterId, "超凡蜘蛛侠2", "asm2.mkv", 8, 0, 3, "bitmapOcr");
+            ScanProgressHub.TrackStarted("subtitle", posterId, sourceId, "超凡蜘蛛侠2", "asm2.mkv", 9, 1, 8, "PGSSUB", "bitmapOcr");
+            ScanProgressHub.TrackDone("subtitle", posterId, sourceId, "超凡蜘蛛侠2", "asm2.mkv", 9, 1, 8, "PGSSUB", "简体中文", "Full", "detected");
+            ScanProgressHub.ItemDone("subtitle", posterId, sourceId, posterId, "超凡蜘蛛侠2", "asm2.mkv", 1, 3, detectedCount: 8, effectsCount: 1, issueCount: 0, subtitleState: "ok");
+            ScanProgressHub.ScanFinished("subtitle", "Completed", 3, 3);
+
+            var types = new List<string>();
+            while (reader.TryRead(out var ev)) types.Add(ev.Type);
+            Assert.Equal(["scan_started", "item_started", "track_started", "track_done", "item_done", "scan_finished"], types);
+
+            var snap = ScanProgressHub.GetSnapshot();
+            Assert.False(snap.Active);
+            Assert.Equal(3, snap.DoneItems);
+            Assert.True(snap.RecentEvents.Length >= 3);
+        }
+        finally
+        {
+            ScanProgressHub.Unsubscribe(subId);
+        }
+        await Task.CompletedTask;
+    }
 }

@@ -78,26 +78,48 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         int count = library.GetCount(query), done = 0;
         var visited = new HashSet<Guid>();
         var reuse = config.ReuseSeasonSubtitles ? new SeasonReuse() : null;
-        if (reuse is not null)
-            await LoadSeasonEvidence(ScanQuery([BaseItemKind.Episode]), state, config.EnableBitmapOcr, reuse, cancellationToken).ConfigureAwait(false);
-        while (true)
+        ScanProgressHub.ScanStarted("subtitle", count);
+        string finishStatus = "Completed";
+        try
         {
-            var page = library.GetItemList(query);
-            if (page.Count == 0) break;
-            foreach (var item in page)
+            if (reuse is not null)
+                await LoadSeasonEvidence(ScanQuery([BaseItemKind.Episode]), state, config.EnableBitmapOcr, reuse, cancellationToken).ConfigureAwait(false);
+            while (true)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var sources = item.GetMediaSources(false);
-                foreach (var source in sources)
+                var page = library.GetItemList(query);
+                if (page.Count == 0) break;
+                foreach (var item in page)
                 {
-                    if (!Guid.TryParse(source.Id, out var id) || !visited.Add(id)) continue;
-                    await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse, cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var sources = item.GetMediaSources(false);
+                    bool emittedItem = false;
+                    foreach (var source in sources)
+                    {
+                        if (!Guid.TryParse(source.Id, out var id) || !visited.Add(id)) continue;
+                        emittedItem |= await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse, done, count, cancellationToken).ConfigureAwait(false);
+                    }
+                    done++;
+                    if (!emittedItem) ScanProgressHub.ProgressTick("subtitle", done, count);
+                    progress.Report(Math.Min(99, 100.0 * done / Math.Max(1, count)));
                 }
-                progress.Report(Math.Min(99, 100.0 * ++done / Math.Max(1, count)));
+                query.StartIndex = done;
             }
-            query.StartIndex = done;
+            progress.Report(100);
         }
-        progress.Report(100);
+        catch (OperationCanceledException)
+        {
+            finishStatus = "Cancelled";
+            throw;
+        }
+        catch
+        {
+            finishStatus = "Failed";
+            throw;
+        }
+        finally
+        {
+            ScanProgressHub.ScanFinished("subtitle", finishStatus, done, count);
+        }
     }
 
     /// <summary>
@@ -114,21 +136,26 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         if (source is null) return false;
         var state = Path.Combine(paths.DataPath, StateDirectory);
         Directory.CreateDirectory(state);
-        await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, ct).ConfigureAwait(false);
+        await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
         return true;
     }
 
-    private async Task ScanMediaSourceAsync(BaseItem item, MediaBrowser.Model.Dto.MediaSourceInfo source, int sourceCount,
-        string state, PluginConfiguration config, BundledTools tools, SeasonReuse? reuse, CancellationToken ct)
+    private async Task<bool> ScanMediaSourceAsync(BaseItem item, MediaBrowser.Model.Dto.MediaSourceInfo source, int sourceCount,
+        string state, PluginConfiguration config, BundledTools tools, SeasonReuse? reuse, int doneItems, int totalItems, CancellationToken ct)
     {
         if (!Guid.TryParse(source.Id, out var id) || source.Path is not { } path || !Path.IsPathFullyQualified(path))
-            return;
+            return false;
         var episode = item as Episode;
         var number = episode is null ? null : EpisodeNumber.Resolve(episode, path);
         var title = episode is { ParentIndexNumber: int s } && number is int e
             ? $"{episode.SeriesName} S{s:D2}E{e:D2} – {episode.Name}" : item.Name;
         var skipReuse = episode is null ? null : ReuseExclusion(episode, sourceCount, path, number);
         var season = skipReuse is null && episode is not null ? episode.SeasonId : Guid.Empty;
+        var poster = episode?.Series ?? (item is Video { PrimaryVersionId: { } primaryId }
+            ? library.GetItemById(primaryId) ?? item : item);
+        Guid posterId = poster.Id;
+        Guid? imageId = poster.HasImage(ImageType.Primary) ? poster.Id : null;
+        bool emitted = false;
 
         await ScanCoordinator.WithSubtitleLockAsync(id, async () =>
         {
@@ -142,16 +169,20 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var ticks = source.RunTimeTicks ?? (isDisc ? 0 : item.RunTimeTicks ?? 0);
             try
             {
-                await Scan(id, title, path, TimeSpan.FromTicks(ticks).TotalSeconds,
-                    state, config, tools, season, number.GetValueOrDefault(), reuse, skipReuse, ct)
+                emitted = await Scan(id, posterId, imageId, title, path, TimeSpan.FromTicks(ticks).TotalSeconds,
+                    state, config, tools, season, number.GetValueOrDefault(), reuse, skipReuse, doneItems, totalItems, ct)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 log.LogWarning(ex, "Subtitle scan failed: {Title} [{File}, source {SourceId}]", title, Path.GetFileName(path), id);
                 await RecordSourceIssue("scanFailed").ConfigureAwait(false);
+                ScanProgressHub.ItemDone("subtitle", posterId, id, imageId, title, Path.GetFileName(path),
+                    doneItems + 1, totalItems, issueCount: 1, subtitleState: "issue", detail: ex.Message);
+                emitted = true;
             }
         }, ct).ConfigureAwait(false);
+        return emitted;
 
         async Task RecordSourceIssue(string issue)
         {
@@ -234,21 +265,30 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         }
     }
 
-    private async Task Scan(Guid id, string title, string path, double duration, string state, PluginConfiguration config, BundledTools tools,
-        Guid season, int episodeNumber, SeasonReuse? reuse, string? skipReuse, CancellationToken ct)
+    private async Task<bool> Scan(Guid id, Guid posterId, Guid? imageId, string title, string path, double duration, string state,
+        PluginConfiguration config, BundledTools tools, Guid season, int episodeNumber, SeasonReuse? reuse, string? skipReuse,
+        int doneItems, int totalItems, CancellationToken ct)
     {
         var recordPath = Path.Combine(state, id.ToString("N") + ".json");
         var record = await ReadRecord(recordPath, ct).ConfigureAwait(false);
         var rows = Streams(id);
         var subtitles = rows.Where(row => row.Type == MediaStreamType.Subtitle).ToArray();
-        if (subtitles.Length == 0) return;
-        if (!string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal)) return;
+        if (subtitles.Length == 0) return false;
+        if (!string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal)) return false;
+        var fileName = Path.GetFileName(path);
         var isDisc = DiscVolume.IsDisc(path);
         var inputs = Inputs(subtitles, path, isDisc);
         if (isDisc && !config.EnableBitmapOcr)
         {
             await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "bitmapDisabled" }, ct).ConfigureAwait(false);
-            return;
+            return false;
+        }
+        bool itemAnnounced = false;
+        void EnsureItemStarted(string phase)
+        {
+            if (itemAnnounced) return;
+            itemAnnounced = true;
+            ScanProgressHub.ItemStarted("subtitle", posterId, id, imageId, title, fileName, subtitles.Length, doneItems, totalItems, phase);
         }
         DiscSubtitleProbe? disc = null;
         if (isDisc)
@@ -256,10 +296,11 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             if (inputs.Length == 0)
             {
                 await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "fileUnavailable" }, ct).ConfigureAwait(false);
-                return;
+                return false;
             }
             var stamp = DiscVolume.Stamp.Read(path)
                 ?? throw new InvalidDataException("Blu-ray disc is unavailable");
+            EnsureItemStarted("discProbe");
             disc = await DiscSubtitleProbe.Read(encoder.ProbePath, path, rows, ct).ConfigureAwait(false);
             if (DiscVolume.Stamp.Read(path) != stamp)
                 throw new InvalidDataException("Blu-ray disc changed during probe");
@@ -330,39 +371,57 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         }
 
         int firstInspectedEdit = edits.Count;
+        int trackProgress = 0;
         if (selected.Count > 0)
         {
             dirty = true;
+            EnsureItemStarted(selected.Any(IsBitmap) ? "bitmapOcr" : "textSample");
             var work = Directory.CreateTempSubdirectory("mafty-subtitles-").FullName;
             try
             {
                 foreach (var input in selected.Where(IsBitmap))
                 {
+                    trackProgress++;
                     if (disc is null && duration <= 0)
                     {
                         log.LogInformation("Bitmap subtitle skipped: {Title} track {Track} – missing playback duration", title, input.Stream.Index);
                         AddIssue(input.Stream, "missingDuration");
+                        ScanProgressHub.TrackDone("subtitle", posterId, id, title, fileName, input.Stream.Index,
+                            trackProgress, selected.Count, input.Stream.Codec, null, null, "skipped", detail: "missingDuration");
                         continue;
                     }
+                    ScanProgressHub.TrackStarted("subtitle", posterId, id, title, fileName, input.Stream.Index,
+                        trackProgress, selected.Count, input.Stream.Codec, "bitmapOcr", input.Stream.Title);
                     try
                     {
                         var sampled = disc is null
                             ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index, duration, ct).ConfigureAwait(false)
                             : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index), duration, ct).ConfigureAwait(false);
                         var (detected, languages) = await Recognition.DetectBitmap(sampled.Images, tools, work, ct).ConfigureAwait(false);
+                        var fxLabel = sampled.Effects == AssEffects.Full ? "Full" : null;
                         if (languages.Length == 0)
                         {
                             edits.Add(new TrackEdit(input.Stream.Index, input.Stream.Codec, null,
                                 Language.Unknown, sampled.Effects, Languages: "", BitmapInconclusive: true,
                                 BitmapVersion: BitmapRecognitionVersion));
                             log.LogInformation("Bitmap subtitle inconclusive: {Title} track {Track} – sampled evidence insufficient", title, input.Stream.Index);
+                            ScanProgressHub.TrackDone("subtitle", posterId, id, title, fileName, input.Stream.Index,
+                                trackProgress, selected.Count, input.Stream.Codec, null, fxLabel, "insufficient");
                         }
-                        else AddEdit(input.Stream, detected, sampled.Effects, languages, BitmapRecognitionVersion);
+                        else
+                        {
+                            var proposed = TitleRules.FormatTitle(detected, languages);
+                            AddEdit(input.Stream, detected, sampled.Effects, languages, BitmapRecognitionVersion);
+                            ScanProgressHub.TrackDone("subtitle", posterId, id, title, fileName, input.Stream.Index,
+                                trackProgress, selected.Count, input.Stream.Codec, proposed, fxLabel, "detected");
+                        }
                     }
                     catch (Exception ex) when (IsScanError(ex))
                     {
                         AddIssue(input.Stream, "scanFailed");
                         log.LogInformation("Bitmap subtitle failed: {Title} track {Track} – {Reason}", title, input.Stream.Index, ex.Message);
+                        ScanProgressHub.TrackDone("subtitle", posterId, id, title, fileName, input.Stream.Index,
+                            trackProgress, selected.Count, input.Stream.Codec, null, null, "failed", detail: "scanFailed");
                     }
                 }
 
@@ -372,6 +431,10 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                     bool isEmbeddedGroup = !groupInputs[0].Stream.IsExternal;
                     long fileBytes = isEmbeddedGroup ? new FileInfo(group.Key).Length : 0;
                     var primaryWindows = isEmbeddedGroup ? Recognition.TextSampleWindows(duration, fileBytes) : [];
+                    ScanProgressHub.TrackStarted("subtitle", posterId, id, title, fileName, groupInputs[0].Stream.Index,
+                        trackProgress + 1, selected.Count, groupInputs[0].Stream.Codec,
+                        primaryWindows.Length > 0 ? "textSample" : "textExtract",
+                        groupInputs.Length > 1 ? $"{groupInputs.Length} 轨批量提取" : groupInputs[0].Stream.Title);
 
                     var pendingFullExtract = new List<Input>();
                     if (primaryWindows.Length > 0)
@@ -525,28 +588,49 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         if (!SourceMatches(id, current, path, disc, fingerprint))
         {
             await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "sourceChanged" }, ct).ConfigureAwait(false);
-            return;
+            if (itemAnnounced)
+                ScanProgressHub.ItemDone("subtitle", posterId, id, imageId, title, fileName, doneItems + 1, totalItems,
+                    issueCount: 1, subtitleState: "issue", detail: "sourceChanged");
+            return itemAnnounced;
         }
         var history = edits.Concat(cached.Where(edit => !edits.Any(active => active.Index == edit.Index && active.Codec == edit.Codec)
             && !issues.Any(issue => issue.Index == edit.Index && issue.Codec == edit.Codec && issue.Reason != "bitmapDisabled")))
             .OrderBy(edit => edit.Index).ToArray();
-        if (dirty || !issues.SequenceEqual(record?.Issues ?? []))
+        bool issuesChanged = !issues.SequenceEqual(record?.Issues ?? []);
+        if (dirty || issuesChanged)
             await SaveRecord(recordPath, new(fingerprint, history, issues.ToArray()), ct).ConfigureAwait(false);
         if (episode is not null)
             for (int i = firstInspectedEdit; i < edits.Count; i++)
                 if (StreamsMatch(edits[i], rows)) episode.Observe(edits[i]);
 
-        if (dirty)
+        if (dirty || itemAnnounced)
         {
-            int detectedCount = edits.Count(edit => !edit.BitmapInconclusive && edit.Proposed is not null);
+            int detectedCount = history.Count(edit => !edit.BitmapInconclusive && TitleRules.FormatTitle(edit.Language, edit.Languages) is not null);
             var explanation = reasons?.Count > 0
                 ? string.Join(", ", reasons.Select(reason => $"{reason.Value} {reason.Key}"))
                 : selected.Count > 0 && reuse is not null && skipReuse is not null ? skipReuse : "—";
-            int limited = edits.Count(edit => edit.Effect == AssEffects.Limited);
-            int full = edits.Count(edit => edit.Effect == AssEffects.Full);
-            log.LogInformation("Subtitles (read-only): {Title} [{File}] – scanned {Scanned}, season reused {Reused}, cached {Cached}; identified {Detected}; limited ASS effects {Limited}, full effects {Full}. Scan reasons: {Reasons}",
-                title, Path.GetFileName(path), selected.Count, reused, cachedCount, detectedCount, limited, full, explanation);
+            int limited = history.Count(edit => edit.Effect == AssEffects.Limited);
+            int full = history.Count(edit => edit.Effect == AssEffects.Full);
+            int failedIssues = issues.Count(issue => issue.Reason is not ("bitmapDisabled" or "bitmapLanguageSkipped" or "discPlaylistUnused" or "missingDuration" or "unsupported"));
+            int inconclusiveCount = history.Count(edit => edit.BitmapInconclusive || (TitleRules.FormatTitle(edit.Language, edit.Languages) is null && edit.Effect != AssEffects.Full));
+            int issueCount = failedIssues + (detectedCount == 0 && full == 0 && inconclusiveCount > 0 ? inconclusiveCount : 0);
+            string subState = issueCount > 0 ? "issue" : "ok";
+            if (dirty)
+            {
+                log.LogInformation("Subtitles (read-only): {Title} [{File}] – scanned {Scanned}, season reused {Reused}, cached {Cached}; identified {Detected}; limited ASS effects {Limited}, full effects {Full}. Scan reasons: {Reasons}",
+                    title, fileName, selected.Count, reused, cachedCount, detectedCount, limited, full, explanation);
+            }
+            string summaryDetail = selected.Count > 0
+                ? $"已扫 {selected.Count} 轨，识别 {detectedCount} 轨" + (full > 0 ? $" · FX {full}" : "")
+                : reused > 0
+                    ? $"同季复用 {reused} 轨" + (full > 0 ? $" · FX {full}" : "")
+                    : $"已识别 {detectedCount} 轨";
+            ScanProgressHub.ItemDone("subtitle", posterId, id, imageId, title, fileName,
+                doneItems + 1, totalItems, detectedCount: detectedCount, effectsCount: full, issueCount: issueCount,
+                subtitleState: subState, detail: summaryDetail, recordInFeed: selected.Count > 0 || reused > 0 || issueCount > 0);
+            return true;
         }
+        return false;
 
         void AddEdit(MediaStream stream, Language detected, AssEffects effects, string languages, int bitmapVersion = 0)
         {
@@ -554,6 +638,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             int effectsVersion = SubtitleFormat(stream.Codec) == "ass" ? AssEffectsVersion : 0;
             edits.Add(new TrackEdit(stream.Index, stream.Codec, proposed, detected, effects,
                 Languages: languages, BitmapVersion: bitmapVersion, EffectsVersion: effectsVersion));
+            if (bitmapVersion == 0 && selected.Count > 0)
+            {
+                trackProgress++;
+                ScanProgressHub.TrackDone("subtitle", posterId, id, title, fileName, stream.Index,
+                    Math.Min(trackProgress, selected.Count), selected.Count, stream.Codec,
+                    proposed, effects == AssEffects.Full ? "Full" : null,
+                    proposed is not null ? "detected" : "insufficient");
+            }
             log.LogDebug("Subtitle track {Index}: {Title} [{File}, source {SourceId}] – {Original} → {Detected}",
                 stream.Index, title, Path.GetFileName(path), id, stream.Title, proposed ?? "(none)");
         }
