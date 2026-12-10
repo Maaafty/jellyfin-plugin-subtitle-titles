@@ -1517,9 +1517,9 @@
         }
         const evidenced = editions.filter(e => e.Evidence !== 'candidate');
         const candidates = editions.filter(e => e.Evidence === 'candidate');
-        const primary = evidenced.find(e => e.DolbyVision?.Status === 'confirmed')
+        const primary = evidenced.find(e => e.Status === 'confirmed')
           || evidenced[0]
-          || candidates.find(e => e.DolbyVision?.Status === 'confirmed')
+          || candidates.find(e => e.Status === 'confirmed')
           || candidates[0];
         discStatus.textContent = editions.length + ' ' + t('discPlaylistCount');
 
@@ -1527,30 +1527,30 @@
         const hero = el('div', null, 'maftyDiscHero');
         const heroTop = el('div', null, 'maftyDiscHeroTop');
         const heroLeft = el('div');
-        const dv = primary?.DolbyVision;
+        const st = primary?.Status;
         let heroTitleText = t('discPendingTitle');
         let heroDescText = t('discPendingDesc');
         let heroIsDv = false;
         let badgeText = t('posterPending');
         let badgeCls = 'maftyPill';
-        if (dv?.Status === 'confirmed') {
+        if (st === 'confirmed') {
           heroIsDv = true;
-          const layer = dv.EnhancementLayer || '';
-          heroTitleText = 'Dolby Vision' + (dv.Profile ? ' · Profile ' + dv.Profile : '') + (layer ? ' (' + layer + ')' : '');
+          const layer = primary.EnhancementLayer || '';
+          heroTitleText = 'Dolby Vision' + (primary.DolbyVisionProfile ? ' · Profile ' + primary.DolbyVisionProfile : '') + (layer ? ' (' + layer + ')' : '');
           heroDescText = layer === 'FEL' ? t('discDvFelDesc') : layer === 'MEL' ? t('discDvMelDesc') : t('discDvGenericDesc');
-          badgeText = dv.Profile ? 'DV P' + dv.Profile + (layer ? ' ' + layer : '') : 'DV';
+          badgeText = primary.DolbyVisionProfile ? 'DV P' + primary.DolbyVisionProfile + (layer ? ' ' + layer : '') : 'DV';
           badgeCls = 'maftyPill is-dv';
-        } else if (dv?.Status === 'no-enhancement-layer') {
+        } else if (st === 'no-enhancement-layer') {
           heroTitleText = t('discNoDvTitle');
           heroDescText = t('discNoDvDesc');
           badgeText = t('discNoEnhancement');
           badgeCls = 'maftyPill is-ok';
-        } else if (dv?.Status === 'failed') {
+        } else if (st === 'failed') {
           heroTitleText = t('discFailed');
           heroDescText = '';
           badgeText = t('failed');
           badgeCls = 'maftyPill is-err';
-        } else if (dv?.Status === 'unknown') {
+        } else if (st === 'unknown') {
           heroTitleText = t('discUnconfirmed');
           heroDescText = '';
           badgeText = t('discUnconfirmed');
@@ -1585,16 +1585,16 @@
           const evKey = ed.Evidence === 'authored' ? 'discAuthored' : ed.Evidence === 'navigation' ? 'discNavigation' : 'discCandidate';
           left.append(el('span', t(evKey), 'maftyPill'));
           top.append(left);
-          if (ed.DolbyVision?.Status === 'confirmed') {
-            const dvText = ed.DolbyVision.Profile
-              ? 'DV P' + ed.DolbyVision.Profile + (ed.DolbyVision.EnhancementLayer ? ' ' + ed.DolbyVision.EnhancementLayer : '')
+          if (ed.Status === 'confirmed') {
+            const dvText = ed.DolbyVisionProfile
+              ? 'DV P' + ed.DolbyVisionProfile + (ed.EnhancementLayer ? ' ' + ed.EnhancementLayer : '')
               : 'DV';
             top.append(el('span', dvText, 'maftyPill is-dv'));
-          } else if (ed.DolbyVision?.Status === 'no-enhancement-layer') {
+          } else if (ed.Status === 'no-enhancement-layer') {
             top.append(el('span', t('discNoEnhancement'), 'maftyPill is-ok'));
-          } else if (ed.DolbyVision?.Status === 'failed') {
+          } else if (ed.Status === 'failed') {
             top.append(el('span', t('discFailed'), 'maftyPill is-err'));
-          } else if (ed.DolbyVision?.Status === 'unknown') {
+          } else if (ed.Status === 'unknown') {
             top.append(el('span', t('discUnconfirmed'), 'maftyPill is-warn'));
           }
           box.append(top);
