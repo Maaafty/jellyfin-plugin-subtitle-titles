@@ -10,8 +10,9 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
 internal static class DiscNavigator
 {
+    internal sealed record AudioTrack(string Codec, string? Channels, string? Language);
     internal sealed record Edition(string Playlist, string? Name, string Evidence, double DurationSeconds,
-        string ContentGroup, string[] Clips, int Chapters);
+        string ContentGroup, string[] Clips, int Chapters, AudioTrack[] AudioTracks, string[] SubtitleLanguages);
 
     private const string PlaylistDirectory = "BDMV/PLAYLIST";
     private const string JarDirectory = "BDMV/JAR";
@@ -19,7 +20,8 @@ internal static class DiscNavigator
     private const int XmlLimit = 1024 * 1024;
     private const int Clock = 45000;
 
-    private sealed record Playlist(string File, long Ticks, string ContentGroup, string[] Clips, int Chapters, bool Repeated);
+    private sealed record Playlist(string File, long Ticks, string ContentGroup, string[] Clips, int Chapters,
+        bool Repeated, AudioTrack[] AudioTracks, string[] SubtitleLanguages);
 
     private sealed class MetadataBudget(DiscVolume source) : DiscVolume
     {
@@ -123,7 +125,8 @@ internal static class DiscNavigator
     }
 
     private static Edition ToEdition(Playlist playlist, string? name, string evidence) =>
-        new(playlist.File, name, evidence, playlist.Ticks / (double)Clock, playlist.ContentGroup, playlist.Clips, playlist.Chapters);
+        new(playlist.File, name, evidence, playlist.Ticks / (double)Clock, playlist.ContentGroup, playlist.Clips,
+            playlist.Chapters, playlist.AudioTracks, playlist.SubtitleLanguages);
 
     private static Playlist? ParsePlaylist(string file, ReadOnlySpan<byte> data, Dictionary<int, string>? streams, CancellationToken ct)
     {
@@ -146,6 +149,8 @@ internal static class DiscNavigator
         {
             var clips = new string[count];
             HashSet<(int, uint, uint)>? intervals = count >= 4 ? [] : null;
+            AudioTrack[]? audioTracks = null;
+            string[]? subtitleLanguages = null;
             long ticks = 0, repeatedTicks = 0;
             for (int i = 0; i < count; i++)
             {
@@ -159,7 +164,15 @@ internal static class DiscNavigator
                 var key = keys.Slice(i * keySize, keySize);
                 item[..5].CopyTo(key);
                 item.Slice(12, 8).CopyTo(key[5..]);
-                if ((item[10] & 0x10) != 0 && (item.Length < 34 || !OtherClips(item[34..], item[32], streams))) return null;
+                int stnOffset = 32;
+                if ((item[10] & 0x10) != 0)
+                {
+                    if (item.Length < 34 || !OtherClips(item[34..], item[32], streams)) return null;
+                    stnOffset = 34 + (item[32] - 1) * 10;
+                }
+                // 仅从首个含有效 STN_table 的 PlayItem 读取音轨与 PGS 字幕摘要，零外部进程开销。
+                if (audioTracks is null && stnOffset + 2 <= item.Length)
+                    ParseStnTable(item[stnOffset..], out audioTracks, out subtitleLanguages);
             }
             if (ticks == 0) return null;
             for (int i = 0; i < subpaths; i++)
@@ -179,7 +192,8 @@ internal static class DiscNavigator
             Span<byte> digest = stackalloc byte[32];
             SHA256.HashData(keys, digest);
             int chapters = CountChapters(data, markAddress, extensionAddress, keys);
-            return new(file, ticks, Convert.ToHexString(digest), clips, chapters, repeatedTicks * 2 > ticks);
+            return new(file, ticks, Convert.ToHexString(digest), clips, chapters, repeatedTicks * 2 > ticks,
+                audioTracks ?? [], subtitleLanguages ?? []);
         }
         finally
         {
@@ -205,6 +219,96 @@ internal static class DiscNavigator
         for (int i = 0; i < count - 1; i++)
             if (!TryClip(data[(i * 10)..], streams, out _)) return false;
         return true;
+    }
+
+    private static void ParseStnTable(ReadOnlySpan<byte> data, out AudioTrack[]? audioTracks, out string[]? subtitleLanguages)
+    {
+        audioTracks = null;
+        subtitleLanguages = null;
+        if (!TakeRecord(ref data, out var stn) || stn.Length < 14) return;
+        int videoCount = stn[2];
+        int audioCount = stn[3];
+        int pgCount = stn[4];
+        var cursor = stn[14..];
+
+        // 跳过主视频流条目
+        for (int i = 0; i < videoCount; i++)
+            if (!SkipStnStream(ref cursor, out _)) return;
+
+        var audio = new List<AudioTrack>(audioCount);
+        for (int i = 0; i < audioCount; i++)
+        {
+            if (!SkipStnStream(ref cursor, out var attrs)) return;
+            if (attrs.Length < 5) continue;
+            var codec = AudioCodecName(attrs[0]);
+            if (codec is null) continue;
+            var channels = AudioChannelLayout(attrs[1] >> 4);
+            var language = ReadLanguageCode(attrs.Slice(2, 3));
+            audio.Add(new AudioTrack(codec, channels, language));
+        }
+
+        var subtitles = new List<string>(pgCount);
+        for (int i = 0; i < pgCount; i++)
+        {
+            if (!SkipStnStream(ref cursor, out var attrs)) return;
+            if (attrs.Length < 4 || attrs[0] != 0x90) continue;
+            if (ReadLanguageCode(attrs.Slice(1, 3)) is { } language)
+                subtitles.Add(language);
+        }
+
+        audioTracks = audio.ToArray();
+        subtitleLanguages = subtitles.ToArray();
+    }
+
+    private static bool SkipStnStream(ref ReadOnlySpan<byte> data, out ReadOnlySpan<byte> attributes)
+    {
+        attributes = default;
+        if (data.IsEmpty) return false;
+        int entryLength = data[0];
+        if (1 + entryLength >= data.Length) return false;
+        data = data[(1 + entryLength)..];
+        int attrLength = data[0];
+        if (1 + attrLength > data.Length) return false;
+        attributes = data.Slice(1, attrLength);
+        data = data[(1 + attrLength)..];
+        return true;
+    }
+
+    private static string? AudioCodecName(byte codingType) => codingType switch
+    {
+        0x80 => "LPCM",
+        0x81 => "AC-3",
+        0x82 => "DTS",
+        0x83 => "TrueHD",
+        0x84 => "E-AC-3",
+        0x85 => "DTS-HD HRA",
+        0x86 => "DTS-HD MA",
+        0xA1 => "E-AC-3",
+        0xA2 => "DTS-HD",
+        _ => null,
+    };
+
+    private static string? AudioChannelLayout(int format) => format switch
+    {
+        1 => "1.0",
+        3 => "2.0",
+        6 => "5.1",
+        12 => "7.1",
+        _ => null,
+    };
+
+    private static string? ReadLanguageCode(ReadOnlySpan<byte> code)
+    {
+        if (code.Length != 3) return null;
+        Span<char> chars = stackalloc char[3];
+        for (int i = 0; i < 3; i++)
+        {
+            byte b = code[i];
+            if (b is >= (byte)'A' and <= (byte)'Z') b = (byte)(b + 32);
+            if (b is < (byte)'a' or > (byte)'z') return null;
+            chars[i] = (char)b;
+        }
+        return new string(chars);
     }
 
     private static int CountChapters(ReadOnlySpan<byte> data, uint address, uint extension, ReadOnlySpan<byte> keys)

@@ -76,6 +76,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         {
             AncestorIds = selected, Recursive = true, IsVirtualItem = false, IncludeItemTypes = itemTypes, Limit = 200
         };
+        using var fullRun = ScanCoordinator.EnterFullSubtitleScan();
         var query = ScanQuery([BaseItemKind.Movie, BaseItemKind.Episode]);
         int count = library.GetCount(query), done = 0;
         var visited = new HashSet<Guid>();
@@ -91,52 +92,87 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var sources = item.GetMediaSources(false);
-                var episode = item as Episode;
                 foreach (var source in sources)
                 {
-                    // A version has its own item/database row. Never use the parent item's track indices for it.
-                    if (!Guid.TryParse(source.Id, out var id) || source.Path is not { } path
-                        || !Path.IsPathFullyQualified(path) || !visited.Add(id)) continue;
-                    var number = episode is null ? null : EpisodeNumber.Resolve(episode, path);
-                    var title = episode is { ParentIndexNumber: int s } && number is int e
-                        ? $"{episode.SeriesName} S{s:D2}E{e:D2} – {episode.Name}" : item.Name;
-                    var skipReuse = episode is null ? null : ReuseExclusion(episode, sources.Count, path, number);
-                    var season = skipReuse is null && episode is not null ? episode.SeasonId : Guid.Empty;
-                    if (!File.Exists(path))
-                    {
-                        if (Streams(id).Any(stream => stream.Type == MediaStreamType.Subtitle))
-                            await RecordSourceIssue("fileUnavailable").ConfigureAwait(false);
-                        continue;
-                    }
-                    var ticks = source.RunTimeTicks ?? (DiscVolume.IsIso(path) ? 0 : item.RunTimeTicks ?? 0);
-                    try { await Scan(id, title, path, TimeSpan.FromTicks(ticks).TotalSeconds,
-                        state, config, tools, bitmapReviewAvailable, season, number.GetValueOrDefault(), reuse, skipReuse, cancellationToken)
-                        .ConfigureAwait(false); }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        log.LogWarning(ex, "Subtitle scan failed: {Title} [{File}, source {SourceId}]", title, Path.GetFileName(path), id);
-                        await RecordSourceIssue("scanFailed").ConfigureAwait(false);
-                    }
-                    // Source failures must be visible without overwriting title ownership or recognition evidence.
-                    async Task RecordSourceIssue(string issue)
-                    {
-                        if (config.RestoreTitles) return;
-                        var file = Path.Combine(state, id.ToString("N") + ".json");
-                        try
-                        {
-                            var old = await ReadRecord(file, cancellationToken).ConfigureAwait(false);
-                            await SaveRecord(file, (old ?? new("", [])) with { SourceIssue = issue }, cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-                        { log.LogWarning(ex, "Could not store subtitle scan status: {Title} [{File}]", title, Path.GetFileName(path)); }
-                    }
+                    if (!Guid.TryParse(source.Id, out var id) || !visited.Add(id)) continue;
+                    await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, bitmapReviewAvailable,
+                        reuse, cancellationToken).ConfigureAwait(false);
                 }
                 progress.Report(Math.Min(99, 100.0 * ++done / Math.Max(1, count)));
             }
             query.StartIndex = done;
         }
         progress.Report(100);
+    }
+
+    /// <summary>
+    /// 供单片源手动触发和入库增量扫描复用的单片源扫描入口。
+    /// </summary>
+    internal async Task<bool> ScanSingleSourceAsync(BaseItem item, Guid sourceId, PluginConfiguration config, CancellationToken ct)
+    {
+        var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
+        var tools = plugin.Tools;
+        if (!config.RestoreTitles && (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable)))
+            throw new InvalidOperationException("The bundled subtitle tools are missing or incompatible.");
+        var sources = item.GetMediaSources(false);
+        var source = sources.FirstOrDefault(entry => Guid.TryParse(entry.Id, out var id) && id == sourceId);
+        if (source is null) return false;
+        var state = Path.Combine(paths.DataPath, StateDirectory);
+        Directory.CreateDirectory(state);
+        bool bitmapReviewAvailable = !config.RestoreTitles && config.EnableBitmapOcr && tools.BitmapBestModelsAvailable;
+        await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, bitmapReviewAvailable,
+            reuse: null, ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task ScanMediaSourceAsync(BaseItem item, MediaBrowser.Model.Dto.MediaSourceInfo source, int sourceCount,
+        string state, PluginConfiguration config, BundledTools tools, bool bitmapReviewAvailable, SeasonReuse? reuse, CancellationToken ct)
+    {
+        // 多版本影片每个版本都有独立的数据库行，必须使用 source.Id 对应的轨道。
+        if (!Guid.TryParse(source.Id, out var id) || source.Path is not { } path || !Path.IsPathFullyQualified(path))
+            return;
+        var episode = item as Episode;
+        var number = episode is null ? null : EpisodeNumber.Resolve(episode, path);
+        var title = episode is { ParentIndexNumber: int s } && number is int e
+            ? $"{episode.SeriesName} S{s:D2}E{e:D2} – {episode.Name}" : item.Name;
+        var skipReuse = episode is null ? null : ReuseExclusion(episode, sourceCount, path, number);
+        var season = skipReuse is null && episode is not null ? episode.SeasonId : Guid.Empty;
+
+        await ScanCoordinator.WithSubtitleLockAsync(id, async () =>
+        {
+            if (!File.Exists(path))
+            {
+                if (Streams(id).Any(stream => stream.Type == MediaStreamType.Subtitle))
+                    await RecordSourceIssue("fileUnavailable").ConfigureAwait(false);
+                return;
+            }
+            var ticks = source.RunTimeTicks ?? (DiscVolume.IsIso(path) ? 0 : item.RunTimeTicks ?? 0);
+            try
+            {
+                await Scan(id, title, path, TimeSpan.FromTicks(ticks).TotalSeconds,
+                    state, config, tools, bitmapReviewAvailable, season, number.GetValueOrDefault(), reuse, skipReuse, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "Subtitle scan failed: {Title} [{File}, source {SourceId}]", title, Path.GetFileName(path), id);
+                await RecordSourceIssue("scanFailed").ConfigureAwait(false);
+            }
+        }, ct).ConfigureAwait(false);
+
+        async Task RecordSourceIssue(string issue)
+        {
+            if (config.RestoreTitles) return;
+            var file = Path.Combine(state, id.ToString("N") + ".json");
+            try
+            {
+                var old = await ReadRecord(file, ct).ConfigureAwait(false);
+                await SaveRecord(file, (old ?? new("", [])) with { SourceIssue = issue }, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            { log.LogWarning(ex, "Could not store subtitle scan status: {Title} [{File}]", title, Path.GetFileName(path)); }
+        }
     }
 
     private IReadOnlyList<MediaStream> Streams(Guid id) => repository.GetMediaStreams(new MediaStreamQuery { ItemId = id });

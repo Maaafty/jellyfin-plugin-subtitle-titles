@@ -139,8 +139,11 @@ internal abstract class DiscVolume : IDisposable
     {
         private const string Library = "mreel_udfread";
         static Udf() => NativeLibrary.SetDllImportResolver(typeof(Udf).Assembly, Resolve);
-        private static IntPtr Resolve(string library, Assembly assembly, DllImportSearchPath? searchPath) => library == Library
-            ? NativeLibrary.Load(Path.Combine(Path.GetDirectoryName(assembly.Location)!, "runtime", "linux-x64", "lib", "libudfread.so.0")) : IntPtr.Zero;
+        private static IntPtr Resolve(string library, Assembly assembly, DllImportSearchPath? searchPath)
+        {
+            if (library != Library || BundledTools.RuntimeFolder() is not { } runtime) return IntPtr.Zero;
+            return NativeLibrary.Load(Path.Combine(Path.GetDirectoryName(assembly.Location)!, "runtime", runtime, "lib", "libudfread.so.0"));
+        }
 
         internal sealed class Volume() : SafeHandleZeroOrMinusOneIsInvalid(true)
         { protected override bool ReleaseHandle() { Udf.Close(handle); return true; } }

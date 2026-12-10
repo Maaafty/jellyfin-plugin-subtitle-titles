@@ -1,11 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
-out=/out/runtime/linux-x64
+arch=$(dpkg --print-architecture)
+case "$arch" in
+    amd64) runtime=linux-x64 ;;
+    arm64) runtime=linux-arm64 ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+out="/out/runtime/$runtime"
 mkdir -p "$out"/{bin,lib,opencc,tessdata,licenses}
 # Bookworm's libraries run on Bookworm or newer; keep the target's own glibc.
 . /etc/os-release
-[[ $VERSION_CODENAME == bookworm && $(dpkg --print-architecture) == amd64 ]]
+[[ $VERSION_CODENAME == bookworm ]]
 # Debian signs the package indices. Enable their source counterparts for binary redistribution.
 cat >/etc/apt/sources.list.d/debian.sources <<'EOF'
 Types: deb deb-src
@@ -105,9 +111,9 @@ done
 # Make exact corresponding sources available alongside the archive, not in Jellyfin's install ZIP.
 : > "$out/licenses/packages.tsv"
 while read -r package; do
-    binary=${package%:amd64}
+    binary=${package%:$arch}
     cp -L "/usr/share/doc/$binary/copyright" "$out/licenses/$binary.txt"
     dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' "$package" >> "$out/licenses/packages.tsv"
 done < <(sort -u "$packages")
 mapfile -t sources < <(cut -f3,4 "$out/licenses/packages.tsv" | sort -u | tr '\t' '=')
-apt-get -qq source --print-uris "${sources[@]}" > /out/source-uris
+apt-get -qq source --print-uris "${sources[@]}" > "/out/source-uris-$runtime"

@@ -10,9 +10,22 @@ internal sealed class BundledTools(string pluginDirectory)
 {
     private const string FastBitmapModels = "tessdata";
     private const string BestBitmapModels = "tessdata-best";
-    private readonly string _root = Path.Combine(pluginDirectory, "runtime", "linux-x64");
+    private readonly string _root = Path.Combine(pluginDirectory, "runtime", RuntimeFolder() ?? "linux-x64");
 
-    internal bool Available => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
+    internal static string? RuntimeFolder() => RuntimeFolderFor(OperatingSystem.IsLinux(), RuntimeInformation.ProcessArchitecture);
+
+    internal static string? RuntimeFolderFor(bool isLinux, Architecture architecture)
+    {
+        if (!isLinux) return null;
+        return architecture switch
+        {
+            Architecture.X64 => "linux-x64",
+            Architecture.Arm64 => "linux-arm64",
+            _ => null,
+        };
+    }
+
+    internal bool Available => RuntimeFolder() is not null
         && File.Exists(Path.Combine(_root, "bin", "opencc"))
         && File.Exists(Path.Combine(_root, "opencc", "s2t.json"))
         && File.Exists(Path.Combine(_root, "opencc", "t2s.json"))

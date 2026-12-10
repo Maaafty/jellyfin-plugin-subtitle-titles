@@ -27,6 +27,7 @@ public sealed class DiscScanTask(ILibraryManager library, IMediaEncoder encoder,
             log.LogWarning("Select media libraries in {PluginName} before running the Blu-ray task", Plugin.DisplayName);
             return;
         }
+        using var fullRun = ScanCoordinator.EnterFullDiscScan();
         var store = new DiscEditionStore(paths.DataPath);
         var query = new InternalItemsQuery { AncestorIds = selected, Recursive = true, IsVirtualItem = false,
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Limit = 200 };
@@ -45,9 +46,11 @@ public sealed class DiscScanTask(ILibraryManager library, IMediaEncoder encoder,
                     var path = source.Path!;
                     try
                     {
-                        await store.Scan(encoder.ProbePath, path, id, (playlist, status, profile) =>
-                            log.LogInformation("Blu-ray result: {Title} [{File}, source {SourceId}, {Playlist}] – {Status}, Dolby Vision profile {Profile}",
-                                item.Name, Path.GetFileName(path), id, playlist, status, profile), cancellationToken).ConfigureAwait(false);
+                        await ScanCoordinator.WithDiscLockAsync(id, () =>
+                            store.Scan(encoder.ProbePath, path, id, (playlist, status, profile, layer) =>
+                                log.LogInformation("Blu-ray result: {Title} [{File}, source {SourceId}, {Playlist}] – {Status}, Dolby Vision profile {Profile} ({Layer})",
+                                    item.Name, Path.GetFileName(path), id, playlist, status, profile, layer ?? "—"), cancellationToken),
+                            cancellationToken).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     { log.LogWarning(ex, "Blu-ray probe failed: {Title} [{File}, source {SourceId}]", item.Name, Path.GetFileName(path), id); }

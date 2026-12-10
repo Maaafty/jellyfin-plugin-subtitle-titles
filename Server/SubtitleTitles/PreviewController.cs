@@ -5,17 +5,24 @@ using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
 [ApiController]
 [Authorize(Policy = Policies.RequiresElevation)]
 [Route("MaftySubtitleTitles/Results")]
-public sealed class PreviewController(IApplicationPaths paths, ILibraryManager library, IMediaStreamRepository repository) : ControllerBase
+public sealed class PreviewController(
+    IApplicationPaths paths,
+    ILibraryManager library,
+    IMediaStreamRepository repository,
+    IMediaEncoder encoder,
+    ILoggerFactory loggerFactory) : ControllerBase
 {
     public sealed record Source(Guid Id, string Name, string? File, int? Season, int? Episode,
         bool HasSubtitleResult, Guid? DiscItemId = null);
@@ -122,7 +129,50 @@ public sealed class PreviewController(IApplicationPaths paths, ILibraryManager l
         return await new DiscEditionStore(paths.DataPath).Describe(path, sourceId, ct).ConfigureAwait(false);
     }
 
-    private static Subtitle DescribeTrack(ScanTask.ScanRecord record, ScanTask.TrackIdentity? identity, MediaStream stream)
+    [HttpPost("{sourceId:guid}/Scan")]
+    public async Task<ActionResult<Subtitle[]>> ScanSource(Guid sourceId, [FromQuery] string mode = "preview", CancellationToken ct = default)
+    {
+        var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
+        var selected = plugin.Configuration.LibraryIds.ToHashSet();
+        if (selected.Count == 0 || library.GetItemById(sourceId) is not { } item
+            || !item.GetAncestorIds().Any(selected.Contains)) return NotFound();
+        var baseConfig = plugin.Configuration;
+        var overrideConfig = new PluginConfiguration
+        {
+            LibraryIds = baseConfig.LibraryIds,
+            EnableBitmapOcr = baseConfig.EnableBitmapOcr,
+            ReuseSeasonSubtitles = false,
+            ApplyTitles = string.Equals(mode, "apply", StringComparison.OrdinalIgnoreCase),
+            RestoreTitles = string.Equals(mode, "restore", StringComparison.OrdinalIgnoreCase),
+            AutoScanOnLibraryChange = baseConfig.AutoScanOnLibraryChange,
+            AutoScanDelaySeconds = baseConfig.AutoScanDelaySeconds,
+        };
+        var task = new ScanTask(library, encoder, repository, paths, loggerFactory.CreateLogger<ScanTask>());
+        bool ok = await task.ScanSingleSourceAsync(item, sourceId, overrideConfig, ct).ConfigureAwait(false);
+        if (!ok) return NotFound();
+        var refreshed = await GetTracks(sourceId, ct).ConfigureAwait(false);
+        return refreshed.Result is NotFoundResult ? Array.Empty<Subtitle>() : refreshed;
+    }
+
+    [HttpPost("{itemId:guid}/{sourceId:guid}/Disc/Scan")]
+    public async Task<ActionResult<DiscEditionCatalog>> ScanDisc(Guid itemId, Guid sourceId, CancellationToken ct)
+    {
+        var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
+        var selected = plugin.Configuration.LibraryIds.ToHashSet();
+        if (selected.Count == 0 || library.GetItemById(itemId) is not { } item
+            || !item.GetAncestorIds().Any(selected.Contains)) return NotFound();
+        var source = item.GetMediaSources(false).FirstOrDefault(s => Guid.TryParse(s.Id, out var id) && id == sourceId);
+        if (source?.Path is not { } path || !DiscVolume.IsDisc(path)) return NotFound();
+        var store = new DiscEditionStore(paths.DataPath);
+        var log = loggerFactory.CreateLogger<DiscScanTask>();
+        await ScanCoordinator.WithDiscLockAsync(sourceId, () =>
+            store.Scan(encoder.ProbePath, path, sourceId, (playlist, status, profile, layer) =>
+                log.LogInformation("Blu-ray single scan: {Title} [{File}, source {SourceId}, {Playlist}] – {Status}, Dolby Vision profile {Profile} ({Layer})",
+                    item.Name, Path.GetFileName(path), sourceId, playlist, status, profile, layer ?? "—"), ct), ct).ConfigureAwait(false);
+        return await store.Describe(path, sourceId, ct).ConfigureAwait(false);
+    }
+
+    internal static Subtitle DescribeTrack(ScanTask.ScanRecord record, ScanTask.TrackIdentity? identity, MediaStream stream)
     {
         var codec = stream.Codec ?? "";
         var current = stream.Title;

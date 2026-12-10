@@ -4,7 +4,7 @@ mReel 的 Jellyfin 配套插件。服务器端识别字幕轨，默认只生成�
 
 ## 安装
 
-此安装包针对 **Linux x86_64 的 Jellyfin 10.11.11**（包括 fnOS 上的 Docker 版）。包含 fastText 语言模型、OpenCC 和简繁字典、Tesseract 及简中／繁中／英文模型，不必另装系统包，不必重建 Jellyfin 镜像。语言识别在服务器本地完成；插件使用 Jellyfin 自带的 FFmpeg。
+此安装包针对 **Linux x86_64 与 Linux ARM64 的 Jellyfin 10.11.11**（包括 fnOS / ARM NAS 上的 Docker 版）。包含 fastText 语言模型、OpenCC 和简繁字典、Tesseract 及简中／繁中／英文模型，不必另装系统包，不必重建 Jellyfin 镜像。语言识别在服务器本地完成；插件使用 Jellyfin 自带的 FFmpeg。
 
 1. 在 Jellyfin「控制台 → 插件 → 仓库」添加发布方提供的 `manifest.json` URL。
 2. 在「插件目录」安装 **mReel Media Inspector**，然后重启 Jellyfin。旧名称为 **Mafty Media Inspector**（更早叫 **Mafty Subtitle Titles**）。插件 ID、配置文件和扫描缓存不变，直接更新，不必卸载旧版或重加仓库。
@@ -32,7 +32,12 @@ mReel 的 Jellyfin 配套插件。服务器端识别字幕轨，默认只生成�
 
 升级后旧 PGS 开关不会自动启用新抽样任务。已有有效的 PGS 识别结果保留，旧文本字幕仍可沿用已有识别缓存。
 
-运行按钮会先保存设置，再启动对应任务。设置页同时显示两个任务的状态；Jellyfin 的「计划任务」仍可用于配置定时运行。
+运行按钮会先保存设置，再启动对应任务。设置页同时显示两个任务的状态；Jellyfin 的「计划任务」仍可用于配置定时运行。详情面板也支持对单个片源直接执行「扫描此片字幕」「应用此片标题」「恢复此片标题」以及「探测此盘规格」，与全库任务共用互斥锁，互不冲突。
+
+### 客户端免写库只读接口与入库增量扫描
+
+- **客户端只读字幕接口（`GET /MaftySubtitleTitles/Subtitles/{itemId}/{sourceId}`）**：面向普通已登录播放用户开放。mReel 在原文件直播放且轨道索引和格式严格匹配时，可直接从插件缓存读取建议标题与 ASS 特效级别（在字幕菜单中自动展示「特效 / Effects」标识），**无需开启「写入 Jellyfin 数据库」**，也不怕 Jellyfin 刷新元数据覆盖标题。
+- **入库增量自动扫描**：在「扫描设置」中可选开启「新片入库或更新后自动增量扫描」（默认关闭）。开启后监听媒体库入库/更新事件并防抖延迟（默认 60 秒，避免与 Jellyfin 自身探测并发），仅在后台单并发增量处理新增或变更条目。
 
 Jellyfin 重新探测片源时可能恢复原标题。插件能复用未改变文件的检测记录；如设定计划任务，应安排在 Jellyfin 媒体库扫描之后，不与它并发。
 
@@ -53,7 +58,7 @@ mReel 跨集记忆内封字幕时会同时核对完整版本标题和语言。�
 
 「媒体识别结果」→ 影片海报 → 选光盘片源 →「光盘规格」。即使没扫过字幕，也能查看原盘版本。盘内制作资料和 HDMV 标题导航支持的版本，与未确认的候选列表分开显示；这两种静态证据都不等于实播按过原盘菜单。使用同样的片段和入出时间的列表归为同一剪辑，仍保留列表编号和各自的结果，以免混用有区别的字幕、音轨或章节。
 
-插件静态读取已知的 Sony `playlists.xml`、Warner / Pixelogic `bluray_project.bin`、`playbackconfig.xml` 和可直接解析的 HDMV 标题导航，不运行盘上的 Java。没有可信证据时提供候选，不把最长列表认作正片。光盘任务逐条探测有证据的列表；没有证据时只探测排序最靠前的候选。检测使用显式 `.mpls` 编号，确认 HEVC 主层、增强层及杜比视界 RPU 才标记 Profile 7；无法确认不代表片源没有杜比视界。旧的单列表缓存不沿用，可按需运行任务生成列表级结果。
+插件静态读取已知的 Sony `playlists.xml`、Warner / Pixelogic `bluray_project.bin`、`playbackconfig.xml` 和可直接解析的 HDMV 标题导航，不运行盘上的 Java，并从每个 `.mpls` 的静态流表（`STN_table`）解析音轨编码/声道/语言、PGS 字幕语言与章节数，导航结果按文件指纹持久化缓存，避免打开详情页反复唤醒硬盘。没有可信证据时提供候选，不把最长列表认作正片。光盘任务逐条探测有证据的列表；没有证据时只探测排序最靠前的候选。检测使用显式 `.mpls` 编号，确认 HEVC 主层、增强层及杜比视界 RPU 才标记 Profile 7，并进一步解析 RPU 头以区分 **`FEL` 与 `MEL`**；无法确认不代表片源没有杜比视界。旧的单列表缓存不沿用，可按需运行任务生成列表级结果。
 影片的 Dolby Vision 规格不等于实际播放输出；播放信息分别展示两者。
 
 mReel 的影片详情可以选择光盘版本。播放请求只允许读取选定列表和它引用的片段及索引；不会在读取失败时悄悄切到另一条列表。选定列表后，音轨和字幕由播放器从该列表读取，不套用 Jellyfin 默认列表的轨道编号。
@@ -63,7 +68,15 @@ mReel 的影片详情可以选择光盘版本。播放请求只允许读取选�
 在开发机运行下列命令，URL 改成最终用于托管文件的地址。打包机需要 Docker、.NET SDK、Python 3.11 和 curl，普通安装者不需要这些工具。
 
 ```sh
+# 仅打包 Linux x86_64（默认）
 python3 Server/SubtitleTitles/package.py https://你的下载站/mafty-subtitle-titles
+
+# 仅打包 Linux ARM64，或打包同时包含 x64 与 arm64 运行时的通用包
+python3 Server/SubtitleTitles/package.py --arch arm64 https://你的下载站/mafty-subtitle-titles
+python3 Server/SubtitleTitles/package.py --arch universal https://你的下载站/mafty-subtitle-titles
+
+# 运行插件单元测试
+dotnet test Server/SubtitleTitles.Tests/SubtitleTitles.Tests.csproj -c Release --artifacts-path build/jellyfin -p:NuGetAudit=false
 ```
 
 把 `build/jellyfin-repository/` 中的 `manifest.json`、Linux x86_64 ZIP 和 `*-dependency-sources.tar` 一起放到该地址。用户添加的是 `manifest.json` 的 URL。依赖许可证和版本清单在 ZIP 的 `runtime/linux-x64/licenses/` 中；用户安装时不会下载源码归档。已有 ZIP 换发布地址时，用同一命令加 `--manifest-only`，不会更改已验证的 ZIP 文件。

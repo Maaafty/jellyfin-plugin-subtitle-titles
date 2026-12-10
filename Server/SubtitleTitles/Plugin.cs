@@ -29,4 +29,6 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     public bool RestoreTitles { get; set; }
     public bool EnableBitmapOcr { get; set; }
     public bool ReuseSeasonSubtitles { get; set; }
+    public bool AutoScanOnLibraryChange { get; set; }
+    public int AutoScanDelaySeconds { get; set; } = 60;
 }

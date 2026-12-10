@@ -5,7 +5,8 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
 internal static class DiscProbe
 {
-    internal sealed record Result(string Status, int? Profile = null, int? VerifiedPlaylist = null);
+    internal sealed record Result(string Status, int? Profile = null, int? VerifiedPlaylist = null, string? EnhancementLayer = null);
+
     private const string BasePid = "0x1011";
     private const string EnhancementPid = "0x1015";
 
@@ -21,14 +22,24 @@ internal static class DiscProbe
         if (!video.EnumerateArray().Any(stream => IsHevc(stream, BasePid))) return new("unknown");
         if (!video.EnumerateArray().Any(stream => IsHevc(stream, EnhancementPid))) return new("no-enhancement-layer", VerifiedPlaylist: playlist);
 
-        // Presence of a secondary HEVC stream alone is not proof it carries Dolby Vision.
-        // Pin the packet probe to the exact playlist used for the stream probe.
+        // 存在第二个 HEVC 流并不代表一定是杜比视界；锁定到同一播放列表探测 0x1015 数据包里的 RPU。
         using var packets = JsonDocument.Parse(await Tool.Run(ffprobe, ["-v", "error", ..bounds,
             "-read_intervals", "%+#96",
             "-select_streams", "i:" + EnhancementPid, "-show_packets", "-show_data", "-show_entries", "packet=data", "-of", "json", input], ct, TimeSpan.FromSeconds(20)).ConfigureAwait(false));
-        if (packets.RootElement.TryGetProperty("packets", out var found)
-            && found.EnumerateArray().Any(packet => packet.TryGetProperty("data", out var data) && HasRpu(data.GetString() ?? "")))
-            return new("confirmed", 7, playlist);
+        if (packets.RootElement.TryGetProperty("packets", out var found))
+        {
+            bool hasRpu = false;
+            foreach (var packet in found.EnumerateArray())
+            {
+                if (!packet.TryGetProperty("data", out var data)) continue;
+                var dump = data.GetString() ?? "";
+                if (!HasRpu(dump)) continue;
+                hasRpu = true;
+                if (ParseEnhancementLayer(dump) is { } layer)
+                    return new("confirmed", 7, playlist, layer);
+            }
+            if (hasRpu) return new("confirmed", 7, playlist);
+        }
         return new("unknown");
     }
 
@@ -38,7 +49,7 @@ internal static class DiscProbe
 
     internal static bool HasRpu(string dump)
     {
-        // Keep the six-byte Annex-B signature across rows, ignoring the ASCII column.
+        // 跨行匹配 6 字节 Annex-B 杜比视界 RPU 签名（00 00 01 7c 01 19），忽略右侧 ASCII 列。
         const ulong mask = 0xffffffffffff;
         const ulong rpu = 0x0000017c0119;
         ulong window = 0;
@@ -62,10 +73,155 @@ internal static class DiscProbe
         return false;
     }
 
+    /// <summary>
+    /// 从 ffprobe 数据包 hex dump 中提取首个杜比视界 UNSPEC62 RPU 头，区分增强层是 FEL 还是 MEL。
+    /// </summary>
+    internal static string? ParseEnhancementLayer(string dump)
+    {
+        var bytes = ExtractHexDumpBytes(dump);
+        return ParseEnhancementLayerFromAnnexB(bytes);
+    }
+
+    internal static string? ParseEnhancementLayerFromAnnexB(ReadOnlySpan<byte> data)
+    {
+        for (int i = 0; i + 6 < data.Length; i++)
+        {
+            if (data[i] != 0x00 || data[i + 1] != 0x00 || data[i + 2] != 0x01
+                || data[i + 3] != 0x7c || data[i + 4] != 0x01 || data[i + 5] != 0x19)
+                continue;
+
+            int payloadStart = i + 6;
+            int payloadEnd = data.Length;
+            for (int j = payloadStart; j + 2 < data.Length; j++)
+            {
+                if (data[j] == 0x00 && data[j + 1] == 0x00 && (data[j + 2] == 0x01 || (j + 3 < data.Length && data[j + 2] == 0x00 && data[j + 3] == 0x01)))
+                {
+                    payloadEnd = j;
+                    break;
+                }
+            }
+            if (ParseRpuHeaderEnhancementLayer(data[payloadStart..payloadEnd]) is { } layer)
+                return layer;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 解析 rpu_nal_prefix (0x19) 之后的 RPU 头位流，按 disable_residual_flag 区分 FEL 与 MEL。
+    /// </summary>
+    internal static string? ParseRpuHeaderEnhancementLayer(ReadOnlySpan<byte> escapedPayload)
+    {
+        // RPU 头仅需前几十字节，先剥离 HEVC 防竞争字节（00 00 03 -> 00 00）。
+        Span<byte> rbsp = stackalloc byte[64];
+        int length = 0;
+        int zeros = 0;
+        for (int i = 0; i < escapedPayload.Length && length < rbsp.Length; i++)
+        {
+            byte current = escapedPayload[i];
+            if (zeros >= 2 && current == 0x03)
+            {
+                zeros = 0;
+                continue;
+            }
+            rbsp[length++] = current;
+            zeros = current == 0x00 ? zeros + 1 : 0;
+        }
+
+        var reader = new BitReader(rbsp[..length]);
+        if (!reader.TryReadBits(6, out uint rpuType) || rpuType != 2) return null;
+        if (!reader.TryReadBits(11, out uint rpuFormat)) return null;
+        if (!reader.TryReadBits(4, out _)) return null; // vdr_rpu_profile
+        if (!reader.TryReadBits(4, out _)) return null; // vdr_rpu_level
+        if (!reader.TryReadBit(out bool seqInfoPresent) || !seqInfoPresent) return null;
+
+        if (!reader.TryReadBit(out _)) return null; // chroma_resampling_explicit_filter_flag
+        if (!reader.TryReadBits(2, out uint coeffDataType)) return null;
+        if (coeffDataType == 0 && !reader.TryReadUe(out _)) return null; // coefficient_log2_denom
+        if (!reader.TryReadBits(2, out _)) return null; // vdr_rpu_normalized_idc
+        if (!reader.TryReadBit(out _)) return null; // bl_video_full_range_flag
+
+        if ((rpuFormat & 0x700) != 0) return null;
+        if (!reader.TryReadUe(out _)) return null; // bl_bit_depth_minus8
+        if (!reader.TryReadUe(out _)) return null; // el_bit_depth_minus8
+        if (!reader.TryReadUe(out _)) return null; // vdr_bit_depth_minus8
+        if (!reader.TryReadBit(out _)) return null; // spatial_resampling_filter_flag
+        if (!reader.TryReadBits(3, out _)) return null; // reserved_zero_3bits
+        if (!reader.TryReadBit(out bool elSpatialResampling)) return null;
+        if (!reader.TryReadBit(out bool disableResidual)) return null;
+
+        if (disableResidual) return "MEL";
+        return elSpatialResampling ? "FEL" : null;
+    }
+
+    private static byte[] ExtractHexDumpBytes(string dump)
+    {
+        var output = new List<byte>(Math.Min(dump.Length / 3, 4096));
+        foreach (var row in dump.AsSpan().Split('\n'))
+        {
+            var line = dump.AsSpan()[row];
+            if (line.Length < 12 || !line[8..].StartsWith(": ", StringComparison.Ordinal)) continue;
+            var payload = line[10..];
+            int ascii = payload.IndexOf("  ", StringComparison.Ordinal);
+            if (ascii >= 0) payload = payload[..ascii];
+            for (int i = 0; i + 1 < payload.Length;)
+            {
+                if (payload[i] == ' ') { i++; continue; }
+                int high = Hex(payload[i++]), low = Hex(payload[i++]);
+                if (high < 0 || low < 0) break;
+                output.Add((byte)((high << 4) | low));
+            }
+        }
+        return output.ToArray();
+    }
+
+    private ref struct BitReader(ReadOnlySpan<byte> data)
+    {
+        private readonly ReadOnlySpan<byte> _data = data;
+        private int _bitOffset = 0;
+
+        internal bool TryReadBit(out bool value)
+        {
+            value = false;
+            if (!TryReadBits(1, out uint bit)) return false;
+            value = bit != 0;
+            return true;
+        }
+
+        internal bool TryReadBits(int count, out uint value)
+        {
+            value = 0;
+            if (count <= 0 || count > 32 || _bitOffset + count > _data.Length * 8) return false;
+            for (int i = 0; i < count; i++)
+            {
+                int byteIndex = _bitOffset >> 3;
+                int shift = 7 - (_bitOffset & 7);
+                value = (value << 1) | (uint)((_data[byteIndex] >> shift) & 1);
+                _bitOffset++;
+            }
+            return true;
+        }
+
+        internal bool TryReadUe(out uint value)
+        {
+            value = 0;
+            int leadingZeros = 0;
+            while (TryReadBit(out bool bit))
+            {
+                if (bit) break;
+                if (++leadingZeros > 31) return false;
+            }
+            if (leadingZeros == 0) return true;
+            if (!TryReadBits(leadingZeros, out uint suffix)) return false;
+            value = ((1u << leadingZeros) - 1u) + suffix;
+            return true;
+        }
+    }
+
     private static int Hex(char c) => c switch
     {
         >= '0' and <= '9' => c - '0',
         >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
         _ => -1,
     };
 }
