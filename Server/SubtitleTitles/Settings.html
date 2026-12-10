@@ -824,7 +824,7 @@
     .maftySubtitleTitlesPage .maftyDiscHeroDesc { font-size: .78em; color: var(--m-muted); margin-top: .18em; }
     .maftySubtitleTitlesPage .maftyDiscSpecs {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: .5em;
     }
     .maftySubtitleTitlesPage .maftyDiscSpecCell {
@@ -1040,6 +1040,8 @@
       discNavigation: ['Main feature', '主正片'],
       discCandidate: ['Candidate', '候选'],
       discMainPlaylist: ['Main playlist', '主播放列表'],
+      discVideoSpecs: ['Video', '视频画面'],
+      discRangeAudio: ['Dynamic range & audio', '动态范围与沉浸声'],
       discDuration: ['Duration', '正片时长'],
       discAudioSummary: ['Audio & subtitles', '音轨与字幕'],
       discChapters: ['chapters', '章'],
@@ -1049,7 +1051,9 @@
       discDvMelDesc: ['Minimum enhancement layer Dolby Vision (MEL)', '原盘杜比视界（基础双层 MEL）'],
       discDvGenericDesc: ['Dolby Vision confirmed on main playlist', '主播放列表已确认杜比视界'],
       discNoDvTitle: ['No Dolby Vision', '无杜比视界'],
-      discNoDvDesc: ['Standard Blu-ray video (HDR10 or HD, without Dolby Vision)', '标准蓝光画质（HDR10 或高清），不含杜比视界'],
+      discNoDvDesc: ['Standard Blu-ray video, without Dolby Vision', '标准蓝光画质，不含杜比视界'],
+      discCompatSuffix: ['compatible', '兼容'],
+      discPendingShort: ['Not probed', '尚未探测'],
       discPendingTitle: ['Not yet probed', '尚未探测蓝光规格'],
       discPendingDesc: ['Click "Rescan" above to inspect playlists and Dolby Vision.', '点击上方「重新扫描」即可探测杜比视界与播放列表。'],
       discConfirmed: ['Dolby Vision Profile', '杜比视界 Profile'],
@@ -1508,6 +1512,31 @@
         postersWrap.replaceChildren(frag);
       };
 
+      const formatResolution = (w, h) => {
+        if (!w && !h) return '';
+        if (w >= 3200 || h >= 2000) return '4K';
+        if (w >= 1800 || h >= 1000) return '1080p';
+        if (w >= 1200 || h >= 700) return '720p';
+        return h ? h + 'p' : w + 'px';
+      };
+
+      const formatFps = fps => {
+        if (!fps || fps <= 0) return '';
+        const rounded = Math.round(fps * 100) / 100;
+        return rounded + ' fps';
+      };
+
+      const formatVideoLine = ed => {
+        if (!ed) return '';
+        const parts = [];
+        const res = formatResolution(ed.Width, ed.Height);
+        if (res) parts.push(res);
+        if (ed.VideoCodec) parts.push(ed.VideoCodec);
+        const fps = formatFps(ed.FrameRate);
+        if (fps) parts.push(fps);
+        return parts.join(' · ');
+      };
+
       const renderDisc = data => {
         discEditions.replaceChildren();
         const editions = data?.Editions || [];
@@ -1523,11 +1552,13 @@
           || candidates[0];
         discStatus.textContent = editions.length + ' ' + t('discPlaylistCount');
 
-        // 顶部蓝光规格总览卡：把最重要的杜比视界结论与主正片参数直接推到最前面
+        // 顶部蓝光规格总览卡：把杜比视界/动态范围结论与主正片画质参数直接推到最前面
         const hero = el('div', null, 'maftyDiscHero');
         const heroTop = el('div', null, 'maftyDiscHeroTop');
         const heroLeft = el('div');
         const st = primary?.Status;
+        const primaryRes = formatResolution(primary?.Width, primary?.Height);
+        const primaryRange = primary?.DynamicRange || '';
         let heroTitleText = t('discPendingTitle');
         let heroDescText = t('discPendingDesc');
         let heroIsDv = false;
@@ -1538,12 +1569,13 @@
           const layer = primary.EnhancementLayer || '';
           heroTitleText = 'Dolby Vision' + (primary.DolbyVisionProfile ? ' · Profile ' + primary.DolbyVisionProfile : '') + (layer ? ' (' + layer + ')' : '');
           heroDescText = layer === 'FEL' ? t('discDvFelDesc') : layer === 'MEL' ? t('discDvMelDesc') : t('discDvGenericDesc');
+          if (primaryRange && primaryRange !== 'SDR') heroDescText += ' · ' + primaryRange + ' ' + t('discCompatSuffix');
           badgeText = primary.DolbyVisionProfile ? 'DV P' + primary.DolbyVisionProfile + (layer ? ' ' + layer : '') : 'DV';
           badgeCls = 'maftyPill is-dv';
         } else if (st === 'no-enhancement-layer') {
-          heroTitleText = t('discNoDvTitle');
+          heroTitleText = primaryRange ? [primaryRes, primaryRange].filter(Boolean).join(' ') : t('discNoDvTitle');
           heroDescText = t('discNoDvDesc');
-          badgeText = t('discNoEnhancement');
+          badgeText = primaryRange || t('discNoEnhancement');
           badgeCls = 'maftyPill';
         } else if (st === 'failed') {
           heroTitleText = t('discFailed');
@@ -1568,8 +1600,27 @@
             cell.append(el('span', label, 'maftyDiscSpecLabel'), el('span', value, 'maftyDiscSpecValue'));
             specs.append(cell);
           };
-          addSpec(t('discMainPlaylist'), primary.Playlist || '—');
-          addSpec(t('discDuration'), formatDuration(primary.DurationSeconds) + (primary.Chapters > 0 ? ' · ' + primary.Chapters + ' ' + t('discChapters') : ''));
+          const videoLine = formatVideoLine(primary);
+          addSpec(t('discVideoSpecs'), videoLine || t('discPendingShort'));
+
+          const rangeBits = [];
+          if (st === 'confirmed') {
+            rangeBits.push(primary.DolbyVisionProfile ? 'DV P' + primary.DolbyVisionProfile + (primary.EnhancementLayer ? ' ' + primary.EnhancementLayer : '') : 'Dolby Vision');
+          } else if (primaryRange) {
+            rangeBits.push(primaryRange);
+          }
+          if (primary.ImmersiveAudio?.length) {
+            for (const tag of primary.ImmersiveAudio) rangeBits.push(tag);
+          }
+          addSpec(t('discRangeAudio'), rangeBits.length ? rangeBits.join(' · ') : t('discPendingShort'));
+
+          const playlistLine = [
+            primary.Playlist || '—',
+            formatDuration(primary.DurationSeconds),
+            primary.Chapters > 0 ? primary.Chapters + ' ' + t('discChapters') : ''
+          ].filter(Boolean).join(' · ');
+          addSpec(t('discMainPlaylist'), playlistLine);
+
           const audioCount = primary.AudioTracks?.length || 0;
           const subCount = primary.SubtitleLanguages?.length || 0;
           addSpec(t('discAudioSummary'), audioCount + ' ' + t('discTracksUnit') + (subCount > 0 ? ' · ' + subCount + ' ' + t('discSubtitles') : ''));
@@ -1601,7 +1652,7 @@
               : 'DV';
             top.append(el('span', dvText, 'maftyPill is-dv'));
           } else if (ed.Status === 'no-enhancement-layer') {
-            top.append(el('span', t('discNoEnhancement'), 'maftyPill'));
+            top.append(el('span', ed.DynamicRange || t('discNoEnhancement'), 'maftyPill'));
           } else if (ed.Status === 'failed') {
             top.append(el('span', t('discFailed'), 'maftyPill is-err'));
           } else if (ed.Status === 'unknown') {
@@ -1609,7 +1660,11 @@
           }
           box.append(top);
 
-          const metaBits = [formatDuration(ed.DurationSeconds)];
+          const metaBits = [];
+          const edVideo = formatVideoLine(ed);
+          if (edVideo) metaBits.push(edVideo);
+          if (ed.ImmersiveAudio?.length) metaBits.push(ed.ImmersiveAudio.join(' / '));
+          metaBits.push(formatDuration(ed.DurationSeconds));
           if (ed.Chapters > 0) metaBits.push(ed.Chapters + ' ' + t('discChapters'));
           if (ed.SubtitleLanguages?.length) metaBits.push(ed.SubtitleLanguages.length + ' ' + t('discSubtitles'));
           box.append(el('div', metaBits.join(' · '), 'maftyDiscEditionMeta'));

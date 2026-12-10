@@ -55,7 +55,7 @@ jobs:
           source_tar="mafty-subtitle-titles-$version-linux-x64-dependency-sources.tar"
           jq -e --arg version "$version.0" --arg url "$RELEASES/v$version/$archive" \
             --arg checksum "$(md5sum "release/$archive" | cut -d' ' -f1)" --arg timestamp "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-            --arg changelog "Allow season reuse during rule-upgrade refreshes so episodes 3+ reuse freshly scanned results in milliseconds instead of rescanning entire seasons, and lower large-file text sampling threshold to 20 minutes with a 4% intro window for anime episodes. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
+            --arg changelog "Persist per-playlist Blu-ray video specs (resolution, codec, frame rate, HDR10/HDR10+/HLG/SDR) and immersive audio (Dolby Atmos, DTS:X) from ffprobe stream probes and surface them in the plugin dashboard and mReel detail view. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
             'if .[0].versions[0].version == "1.17.0.0" and ([.[0].versions[].version] | index($version) | not) then
                 .[0].versions |= ([{version: $version, targetAbi: .[0].targetAbi, sourceUrl: $url, checksum: $checksum, timestamp: $timestamp, changelog: $changelog}] + .)
              else error("unexpected baseline catalog") end' "$RUNNER_TEMP/previous-manifest.json" > release/manifest.json

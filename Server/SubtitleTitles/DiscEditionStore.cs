@@ -8,13 +8,15 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles;
 public sealed record DiscAudioTrack(string Codec, string? Channels, string? Language);
 public sealed record DiscEdition(string Playlist, string? Name, string Evidence, double DurationSeconds, string ContentGroup,
     string Status, int? DolbyVisionProfile, string? EnhancementLayer = null, int Chapters = 0,
-    DiscAudioTrack[]? AudioTracks = null, string[]? SubtitleLanguages = null);
+    DiscAudioTrack[]? AudioTracks = null, string[]? SubtitleLanguages = null,
+    string? VideoCodec = null, int? Width = null, int? Height = null, double? FrameRate = null,
+    string? DynamicRange = null, string[]? ImmersiveAudio = null);
 public sealed record DiscEditionCatalog(DiscEdition[] Editions);
 
 internal sealed class DiscEditionStore(string dataPath)
 {
     internal const string StateDirectory = "mafty-disc-editions-v1";
-    private const int CurrentProbeVersion = 3;
+    private const int CurrentProbeVersion = 4;
     private readonly string _folder = Path.Combine(dataPath, StateDirectory);
 
     private sealed record Probe(string Fingerprint, DiscProbe.Result Result, int Version = 1);
@@ -105,7 +107,8 @@ internal sealed class DiscEditionStore(string dataPath)
         && (cached.Result.Status == "unknown"
             || (cached.Result.Status == "confirmed"
                 && cached.Result.Profile == 7
-                && cached.Result.EnhancementLayer is null));
+                && cached.Result.EnhancementLayer is null)
+            || (cached.Result.VideoCodec is null && cached.Result.Width is null));
 
     private static DiscEdition ToPublicEdition(DiscNavigator.Edition edition, DiscProbe.Result? result)
     {
@@ -114,7 +117,8 @@ internal sealed class DiscEditionStore(string dataPath)
             : null;
         var subtitles = edition.SubtitleLanguages is { Length: > 0 } langs ? langs : null;
         return new DiscEdition(edition.Playlist, edition.Name, edition.Evidence, edition.DurationSeconds, edition.ContentGroup,
-            result?.Status ?? "not-scanned", result?.Profile, result?.EnhancementLayer, edition.Chapters, audio, subtitles);
+            result?.Status ?? "not-scanned", result?.Profile, result?.EnhancementLayer, edition.Chapters, audio, subtitles,
+            result?.VideoCodec, result?.Width, result?.Height, result?.FrameRate, result?.DynamicRange, result?.ImmersiveAudio);
     }
 
     private async Task Save(Guid id, StoreDocument document, CancellationToken ct)
