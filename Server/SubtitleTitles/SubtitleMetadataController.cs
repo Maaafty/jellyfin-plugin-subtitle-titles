@@ -53,11 +53,13 @@ public sealed class SubtitleMetadataController(
         if (record is null || record.SourceIssue is not null) return new InspectionCatalog([]);
 
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
+        var subtitleStreams = streams.Where(s => s.Type == MediaStreamType.Subtitle).ToDictionary(s => s.Index);
+        var describedAll = PreviewController.DescribeAllTracks(record, streams);
         var inspections = new List<TrackInspection>();
-        foreach (var stream in streams.Where(s => s.Type == MediaStreamType.Subtitle).OrderBy(s => s.Index))
+        foreach (var described in describedAll)
         {
-            var described = PreviewController.DescribeTrack(record, stream);
             if (described.Status != "detected") continue;
+            var stream = subtitleStreams[described.Index];
             var track = Array.Find(record.Tracks, edit => edit.Index == stream.Index && edit.Codec == stream.Codec);
             inspections.Add(new TrackInspection(
                 stream.Index,

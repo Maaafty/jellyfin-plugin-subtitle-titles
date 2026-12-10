@@ -109,9 +109,7 @@ public sealed class PreviewController(
         var record = await JsonSerializer.DeserializeAsync<ScanTask.ScanRecord>(opened, cancellationToken: ct).ConfigureAwait(false);
         if (record is null) return NotFound();
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
-        return streams.Where(stream => stream.Type == MediaStreamType.Subtitle)
-            .OrderBy(stream => stream.Index)
-            .Select(stream => DescribeTrack(record, stream)).ToArray();
+        return DescribeAllTracks(record, streams);
     }
 
     [HttpGet("{itemId:guid}/{sourceId:guid}/Disc")]
@@ -167,6 +165,24 @@ public sealed class PreviewController(
         return await store.Describe(path, sourceId, ct).ConfigureAwait(false);
     }
 
+    internal static Subtitle[] DescribeAllTracks(ScanTask.ScanRecord record, IEnumerable<MediaStream> streams)
+    {
+        var described = streams.Where(stream => stream.Type == MediaStreamType.Subtitle)
+            .OrderBy(stream => stream.Index)
+            .Select(stream => DescribeTrack(record, stream))
+            .ToArray();
+        var resolvedTitles = TitleRules.Disambiguate(described
+            .Select(row => (row.Index, row.DetectedTitle, row.Current))
+            .ToArray());
+        for (int i = 0; i < described.Length; i++)
+        {
+            var row = described[i];
+            if (resolvedTitles.TryGetValue(row.Index, out var finalTitle) && finalTitle != row.DetectedTitle)
+                described[i] = row with { DetectedTitle = finalTitle };
+        }
+        return described;
+    }
+
     internal static Subtitle DescribeTrack(ScanTask.ScanRecord record, MediaStream stream)
     {
         var codec = stream.Codec ?? "";
@@ -177,7 +193,7 @@ public sealed class PreviewController(
             ?? (format is null ? "unsupported" : null);
         if (reason is not null)
         {
-            var issueStatus = reason is "bitmapDisabled" or "missingDuration" or "unsupported" ? "skipped" : "failed";
+            var issueStatus = reason is "bitmapDisabled" or "bitmapLanguageSkipped" or "missingDuration" or "unsupported" ? "skipped" : "failed";
             return new Subtitle(stream.Index, codec, current, null, issueStatus, false, DescribeEffects(codec, null), reason);
         }
 

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 
 namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
@@ -63,6 +64,22 @@ internal static class TitleRules
         "vi" => "越南语",
         "yue" => "粤语",
         "cs" => "捷克语",
+        "nl" => "荷兰语",
+        "pl" => "波兰语",
+        "sv" => "瑞典语",
+        "tr" => "土耳其语",
+        "hu" => "匈牙利语",
+        "da" => "丹麦语",
+        "no" or "nb" or "nn" => "挪威语",
+        "fi" => "芬兰语",
+        "ro" => "罗马尼亚语",
+        "lt" => "立陶宛语",
+        "el" => "希腊语",
+        "he" or "iw" => "希伯来语",
+        "uk" => "乌克兰语",
+        "id" => "印尼语",
+        "ms" => "马来语",
+        "hi" => "印地语",
         _ => SafeEnglishName(code),
     };
 
@@ -81,4 +98,167 @@ internal static class TitleRules
 
     private static bool Bilingual(Language language)
         => language is Language.ChineseEnglish or Language.SimplifiedEnglish or Language.TraditionalEnglish;
+
+    private const int MaxDisambiguatorLength = 18;
+
+    /// <summary>
+    /// 同片源存在多条相同识别语言（撞名）时，自动剥离各原标题在任意位置共有的重复词块，
+    /// 仅保留每条轨道独有的核心区分信息（如字幕组、配音版本），不撞名则保持纯语言名。
+    /// </summary>
+    internal static Dictionary<int, string?> Disambiguate(
+        IReadOnlyList<(int Index, string? DetectedTitle, string? OriginalTitle)> tracks)
+    {
+        var result = new Dictionary<int, string?>(tracks.Count);
+        foreach (var track in tracks)
+            result[track.Index] = track.DetectedTitle;
+
+        foreach (var group in tracks.Where(t => !string.IsNullOrEmpty(t.DetectedTitle))
+                     .GroupBy(t => t.DetectedTitle!, StringComparer.Ordinal))
+        {
+            var items = group.ToArray();
+            if (items.Length < 2) continue;
+
+            var tokenized = new Dictionary<int, List<string>>(items.Length);
+            foreach (var item in items)
+            {
+                var raw = item.OriginalTitle?.Trim();
+                if (string.IsNullOrEmpty(raw) || IsPlaceholderTitle(raw)
+                    || string.Equals(raw, group.Key, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var tokens = TokenizeOriginalTitle(raw);
+                if (tokens.Count > 0)
+                    tokenized[item.Index] = tokens;
+            }
+            if (tokenized.Count == 0) continue;
+
+            // 仅当至少两条撞名轨带有原标题时，才剔除在所有非空原标题里都出现过的公共词块（不限前后位置或顺序）。
+            var common = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (tokenized.Count >= 2)
+            {
+                bool first = true;
+                foreach (var tokens in tokenized.Values)
+                {
+                    var current = new HashSet<string>(tokens, StringComparer.OrdinalIgnoreCase);
+                    if (first)
+                    {
+                        common.UnionWith(current);
+                        first = false;
+                    }
+                    else
+                    {
+                        common.IntersectWith(current);
+                    }
+                }
+            }
+
+            var labels = new Dictionary<int, string>(tokenized.Count);
+            foreach (var (index, tokens) in tokenized)
+            {
+                var unique = new List<string>(tokens.Count);
+                foreach (var token in tokens)
+                {
+                    if (!common.Contains(token) && !unique.Contains(token, StringComparer.OrdinalIgnoreCase))
+                        unique.Add(token);
+                }
+                if (unique.Count == 0) continue;
+                var joined = Abbreviate(string.Join(" · ", unique), MaxDisambiguatorLength);
+                if (joined.Length > 0 && !string.Equals(joined, group.Key, StringComparison.OrdinalIgnoreCase))
+                    labels[index] = joined;
+            }
+
+            if (labels.Count == 0) continue;
+            // 仅在确实产生有效区分时附加副标签；全相同则交回客户端按版本号兜底。
+            var distinctLabels = new HashSet<string>(labels.Values, StringComparer.OrdinalIgnoreCase);
+            if (distinctLabels.Count == 1 && labels.Count == items.Length) continue;
+
+            foreach (var item in items)
+            {
+                if (labels.TryGetValue(item.Index, out var detail))
+                    result[item.Index] = $"{group.Key} · {detail}";
+            }
+        }
+
+        return result;
+    }
+
+    internal static List<string> TokenizeOriginalTitle(string raw)
+    {
+        var tokens = new List<string>();
+        var current = new StringBuilder();
+        int i = 0;
+
+        void Flush()
+        {
+            var token = current.ToString().Trim(' ', '\t', '-', '–', '—', '_', '.', '·', ':', '：', '|', '/', '／');
+            current.Clear();
+            if (token.Length > 0) tokens.Add(token);
+        }
+
+        while (i < raw.Length)
+        {
+            char c = raw[i];
+            if (TryGetClosingBracket(c, out char closing))
+            {
+                Flush();
+                int end = raw.IndexOf(closing, i + 1);
+                if (end > i + 1)
+                {
+                    // 成对括号内部优先保持整体（保留 GP-CCTV、動漫國×惡魔島 等），仅按空格和显式分隔符拆分。
+                    var inner = raw[(i + 1)..end];
+                    foreach (var part in inner.Split([' ', '\t', '/', '／', '·', '|', '：'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        var cleaned = part.Trim('-', '–', '—', '_');
+                        if (cleaned.Length > 0) tokens.Add(cleaned);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+                i++;
+                continue;
+            }
+
+            if (c is ' ' or '\t' or '/' or '／' or '·' or '|' or ':' or '：' or ',' or '，')
+            {
+                Flush();
+                i++;
+                continue;
+            }
+
+            // 括号边界紧邻的连字符（如 中文(繁)-[字幕组]）当作分隔符；词内部的连字符（如 TX-CHS）保留。
+            if (c is '-' or '–' or '—' && (current.Length == 0 || (i + 1 < raw.Length && TryGetClosingBracket(raw[i + 1], out _))))
+            {
+                Flush();
+                i++;
+                continue;
+            }
+
+            current.Append(c);
+            i++;
+        }
+        Flush();
+        return tokens;
+    }
+
+    private static bool TryGetClosingBracket(char open, out char close)
+    {
+        close = open switch
+        {
+            '[' => ']',
+            '【' => '】',
+            '(' => ')',
+            '（' => '）',
+            '{' => '}',
+            _ => '\0',
+        };
+        return close != '\0';
+    }
+
+    private static string Abbreviate(string text, int maxLength)
+        => text.Length <= maxLength ? text : string.Concat(text.AsSpan(0, maxLength - 1).TrimEnd(), "…");
+
+    private static bool IsPlaceholderTitle(string raw) => raw.ToLowerInvariant() switch
+    {
+        "" or "und" or "unknown" or "undefined" or "undetermined" or "未知" or "未定义" or "未定義" or "未指定" or "无标题" or "無標題" => true,
+        _ => false,
+    };
 }

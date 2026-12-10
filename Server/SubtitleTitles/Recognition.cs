@@ -66,6 +66,21 @@ internal static partial class Recognition
     }
 
     /// <summary>
+    /// 判断带明确语言标签的位图轨道是否应跳过 OCR（仅对中/英/日及未标语言轨道执行 PP-OCRv5）。
+    internal static bool ShouldSkipBitmapLanguage(string? trackLanguage)
+    {
+        if (string.IsNullOrWhiteSpace(trackLanguage)) return false;
+        var trimmed = trackLanguage.Trim();
+        int sep = trimmed.IndexOfAny(['-', '_']);
+        var primary = (sep > 0 ? trimmed[..sep] : trimmed).ToLowerInvariant();
+        if (primary.Length < 2 || primary.Length > 3) return false;
+        return primary is not (
+            "und" or "zxx" or "mis" or "mul" or "unk"
+            or "zh" or "zho" or "chi" or "cmn" or "yue" or "chs" or "cht"
+            or "en" or "eng"
+            or "ja" or "jpn");
+    }
+
     /// 判断抽样识别结果是否已足够确定（语言明确，且含中文时已区分简繁）。
     /// </summary>
     internal static bool IsTextEvidenceSettled(Language chinese, string languages)
@@ -221,10 +236,12 @@ internal static partial class Recognition
             if (code == primary.Key) continue;
             var key = StringComparer.Ordinal.Compare(primary.Key, code) < 0 ? (primary.Key, code) : (code, primary.Key);
             var paired = pairs.GetValueOrDefault(key);
+            // 单段内与主语言同屏出现的双语歌词（如插曲/片尾曲）不计入双语，也不应否决已跨段确认的主语言。
+            bool singleRegionPaired = paired.Total >= .55 * support.Total && support.OutsidePeak < MinimumBitmapOutsidePeak;
             if (paired.Total >= MinimumBitmapSupport && paired.OutsidePeak >= MinimumBitmapOutsidePeak
                 && paired.Total >= .30 * totalCoverage && paired.Total >= .55 * support.Total)
                 languages.Add(code);
-            else if (support.Total >= .75 && support.Total >= .18 * totalCoverage)
+            else if (!singleRegionPaired && support.Total >= .75 && support.Total >= .18 * totalCoverage)
                 return (Language.Unknown, ""); // A credible competing language without adequate pairing is not confident monolingual evidence.
         }
         languages.Sort(StringComparer.Ordinal);
@@ -362,7 +379,8 @@ internal static partial class Recognition
     internal static (List<string> Cues, AssEffects Effects) Ass(IEnumerable<string> lines)
     {
         bool events = false, hasEffects = false;
-        var intervals = new Dictionary<TimeSpan, bool>();
+        var advancedMoments = new HashSet<TimeSpan>();
+        var signMoments = new HashSet<TimeSpan>();
         var cues = new Dictionary<(string Start, string End), StringBuilder>();
         foreach (var line in lines)
         {
@@ -372,12 +390,24 @@ internal static partial class Recognition
             if (fields.Length != 10) continue;
             var text = fields[9];
             var tags = Override().Matches(text);
-            bool strong = tags.Any(tag => AdvancedEffect().IsMatch(tag.Value));
-            hasEffects |= strong || tags.Any(tag => Fade().IsMatch(tag.Value));
+            bool strong = false;
+            bool positioned = false;
+            bool styledSign = false;
+            bool faded = false;
+            foreach (Match tag in tags)
+            {
+                var value = tag.Value;
+                if (!strong && AdvancedEffect().IsMatch(value)) strong = true;
+                if (!positioned && PositionTag().IsMatch(value)) positioned = true;
+                if (!styledSign && SignTransformTag().IsMatch(value)) styledSign = true;
+                if (!faded && Fade().IsMatch(value)) faded = true;
+            }
+            bool sign = positioned && styledSign;
+            hasEffects |= strong || sign || faded;
             if (TimeSpan.TryParse(fields[1], CultureInfo.InvariantCulture, out var timecode))
             {
-                if (strong) intervals[timecode] = true;
-                else intervals.TryAdd(timecode, false);
+                if (strong) advancedMoments.Add(timecode);
+                if (sign) signMoments.Add(timecode);
             }
             var builder = new StringBuilder();
             bool drawing = false;
@@ -396,24 +426,19 @@ internal static partial class Recognition
             if (cue.Length > 0) cue.Append('\n');
             cue.Append(builder.ToString().Replace("\\N", "\n").Replace("\\n", "\n").Replace("\\h", " "));
         }
-        return (cues.Values.Select(cue => cue.ToString()).ToList(), ClassifyEffects(hasEffects, intervals));
+        return (cues.Values.Select(cue => cue.ToString()).ToList(), ClassifyEffects(hasEffects, advancedMoments.Count, signMoments.Count));
     }
 
-    private static AssEffects ClassifyEffects(bool hasEffects, Dictionary<TimeSpan, bool> intervals)
+    /// <summary>
+    /// 动漫/电影特效 ASS 判定：包含足够数量的卡拉 OK、动画渐变/位移、向量绘图或定位排版屏幕字即判为完整特效；
+    /// 仅有零星效果或普通淡入淡出则判为少量效果。
+    /// </summary>
+    private static AssEffects ClassifyEffects(bool hasEffects, int advancedCount, int signCount)
     {
         if (!hasEffects) return AssEffects.None;
-        if (intervals.Count < 12) return AssEffects.Limited;
-        var start = intervals.Keys.Min();
-        var duration = (intervals.Keys.Max() - start).TotalSeconds;
-        if (duration == 0) return AssEffects.Limited;
-        int advanced = 0, thirds = 0;
-        foreach (var (time, strong) in intervals)
-        {
-            if (!strong) continue;
-            advanced++;
-            thirds |= 1 << Math.Min(2, (int)(3 * (time - start).TotalSeconds / duration));
-        }
-        return advanced >= 12 && advanced * 10L >= intervals.Count && thirds == 0b111 ? AssEffects.Full : AssEffects.Limited;
+        return advancedCount >= 8 || signCount >= 6 || (advancedCount + signCount) >= 10
+            ? AssEffects.Full
+            : AssEffects.Limited;
     }
 
     internal static IEnumerable<string> Srt(string text)
@@ -435,5 +460,7 @@ internal static partial class Recognition
     [GeneratedRegex(@"\{[^}]*\}")] private static partial Regex Override();
     [GeneratedRegex(@"\\p\s*(\d+)")] private static partial Regex Drawing();
     [GeneratedRegex(@"\\(?:t|move)\s*\(|\\(?:p\s*0*[1-9]|(?:K|k[oft]?)\s*\d+)")] private static partial Regex AdvancedEffect();
+    [GeneratedRegex(@"\\pos\s*\(")] private static partial Regex PositionTag();
+    [GeneratedRegex(@"\\(?:i?clip|org)\s*\(|\\(?:fr[xyz]?|fa[xy])\s*-?\d")] private static partial Regex SignTransformTag();
     [GeneratedRegex(@"\\(?:fade|fad)\s*\(")] private static partial Regex Fade();
 }

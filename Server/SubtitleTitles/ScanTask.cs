@@ -26,13 +26,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     internal const string StateDirectory = "mafty-subtitle-titles";
     internal const string TaskKey = "MaftySubtitleTitles";
     private const int BitmapEvidenceVersion = 2;
-    private const int PreviousBitmapRecognitionVersion = 4;
-    private const int BitmapRecognitionVersion = 5;
+    private const int PreviousBitmapRecognitionVersion = 5;
+    private const int BitmapRecognitionVersion = 6;
+    private const int AssEffectsVersion = 2;
 
     internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null, string? SourceIssue = null);
     internal sealed record TrackIssue(int Index, string? Codec, string Reason);
     internal sealed record TrackEdit(int Index, string Codec, string? Proposed, Language Language, AssEffects? Effect,
-        bool Reused = false, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0);
+        bool Reused = false, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0, int EffectsVersion = 0);
     private sealed record Input(MediaStream Stream, string Path, string Format);
 
     private static bool IsBitmap(Input input) => IsBitmap(input.Format);
@@ -215,7 +216,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                             if (stream.IsExternal || (IsBitmap(input) && !bitmapEnabled)
                                 || record.Issues?.Any(issue => issue.Index == stream.Index && issue.Codec == stream.Codec) == true) continue;
                             var saved = Find(record.Tracks, stream);
-                            if (BitmapRefreshReason(input, saved, mkv) is not null
+                            if (RefreshReason(input, saved, mkv) is not null
                                 || DirectCachedEdit(saved) is not { } direct) continue;
                             sample ??= reuse.Begin(episode.SeasonId, number.GetValueOrDefault(), path, rows);
                             sample.Observe(direct);
@@ -265,7 +266,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         var fingerprint = Fingerprint(path, inputs, disc);
         bool cacheMatches = record is not null && CacheMatches(record, fingerprint, inputs, path, iso);
         var cached = cacheMatches ? record!.Tracks : [];
-        var tracks = inputs.Where(input => !IsBitmap(input) || config.EnableBitmapOcr).ToArray();
+        var tracks = inputs.Where(input => !IsBitmap(input)
+            || (config.EnableBitmapOcr && !Recognition.ShouldSkipBitmapLanguage(input.Stream.Language))).ToArray();
         var issues = new List<TrackIssue>();
         foreach (var stream in subtitles)
         {
@@ -273,6 +275,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             if (format is null || (iso && (stream.IsExternal || format != "sup"))) AddIssue(stream, "unsupported");
             else if (!inputs.Any(input => ReferenceEquals(input.Stream, stream))) AddIssue(stream, "fileUnavailable");
             else if (!config.EnableBitmapOcr && IsBitmap(format)) AddIssue(stream, "bitmapDisabled");
+            else if (IsBitmap(format) && Recognition.ShouldSkipBitmapLanguage(stream.Language)) AddIssue(stream, "bitmapLanguageSkipped");
         }
         var episode = season != Guid.Empty ? reuse?.Begin(season, episodeNumber, path, rows) : null;
         bool mkv = Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
@@ -286,22 +289,23 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var stream = input.Stream;
             var saved = Find(cached, stream);
             bool bitmap = IsBitmap(input);
-            var bitmapRefresh = BitmapRefreshReason(input, saved, mkv);
-            if (bitmapRefresh is null && DirectCachedEdit(saved) is { } direct)
+            var refresh = RefreshReason(input, saved, mkv);
+            if (refresh is null && DirectCachedEdit(saved) is { } direct)
             {
                 dirty |= direct != saved;
                 edits.Add(direct);
                 cachedCount++;
                 continue;
             }
-            var decision = bitmapRefresh is not null
-                ? new SeasonReuse.Decision(null, bitmapRefresh)
+            var decision = refresh is not null
+                ? new SeasonReuse.Decision(null, refresh)
                 : saved is { Reused: false, Languages: null }
                     ? new SeasonReuse.Decision(null, "language list missing")
                     : episode?.Suggest(stream, saved) ?? default;
             if (decision.Edit is { } inference)
             {
                 if (bitmap) inference = inference with { BitmapVersion = BitmapRecognitionVersion };
+                else if (input.Format == "ass") inference = inference with { EffectsVersion = AssEffectsVersion };
                 edits.Add(inference);
                 dirty |= inference != saved;
                 reused++;
@@ -534,8 +538,9 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         void AddEdit(MediaStream stream, Language detected, AssEffects effects, string languages, int bitmapVersion = 0)
         {
             var proposed = TitleRules.FormatTitle(detected, languages);
+            int effectsVersion = SubtitleFormat(stream.Codec) == "ass" ? AssEffectsVersion : 0;
             edits.Add(new TrackEdit(stream.Index, stream.Codec, proposed, detected, effects,
-                Languages: languages, BitmapVersion: bitmapVersion));
+                Languages: languages, BitmapVersion: bitmapVersion, EffectsVersion: effectsVersion));
             log.LogDebug("Subtitle track {Index}: {Title} [{File}, source {SourceId}] – {Original} → {Detected}",
                 stream.Index, title, Path.GetFileName(path), id, stream.Title, proposed ?? "(none)");
         }
@@ -551,14 +556,21 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         => record.Fingerprint == fingerprint || (!iso &&
             record.Fingerprint == Fingerprint(path, inputs.Where(input => !IsBitmap(input) || input.Format == "sup").ToArray()));
 
-    private static string? BitmapRefreshReason(Input input, TrackEdit? saved, bool mkv)
+    private static string? RefreshReason(Input input, TrackEdit? saved, bool mkv)
     {
-        if (!IsBitmap(input) || saved is null) return null;
-        // 升级至 PP-OCRv5 后，之前未得出结论或仅标“中文”未分清简繁的位图轨道会自动重扫一次。
-        if (saved.BitmapVersion < BitmapRecognitionVersion
-            && (saved.BitmapInconclusive || ShouldReviewBitmapScript(saved.Language, saved.Languages)))
-            return "PP-OCRv5 bitmap recognition upgrade";
-        return CurrentBitmapResult(saved, mkv && !input.Stream.IsExternal) ? null : "bitmap evidence version changed";
+        if (saved is null) return null;
+        if (IsBitmap(input))
+        {
+            // 升级至 7 点位图采样与单段歌词修复后，之前未定论或简繁未分的位图轨道会自动重扫一次。
+            if (saved.BitmapVersion < BitmapRecognitionVersion
+                && (saved.BitmapInconclusive || ShouldReviewBitmapScript(saved.Language, saved.Languages)))
+                return "PP-OCRv5 bitmap recognition upgrade";
+            return CurrentBitmapResult(saved, mkv && !input.Stream.IsExternal) ? null : "bitmap evidence version changed";
+        }
+        // ASS 特效门槛升级后，仅对历史标为 Limited 且尚未按新版判定的 ASS 轨重新判定一次。
+        if (input.Format == "ass" && saved.EffectsVersion < AssEffectsVersion && saved.Effect == AssEffects.Limited)
+            return "ASS effects rule upgrade";
+        return null;
     }
 
     private static TrackEdit? DirectCachedEdit(TrackEdit? saved)

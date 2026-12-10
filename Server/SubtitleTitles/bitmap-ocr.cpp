@@ -32,12 +32,12 @@ extern "C" {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr int64_t MiB = 1024 * 1024;
-constexpr double fractions[] = {.15, .35, .55, .75, .90};
+constexpr double fractions[] = {.10, .24, .38, .52, .66, .80, .91};
 constexpr double window_seconds = 10;
 constexpr size_t region_count = std::size(fractions);
-constexpr size_t max_images_per_region = 6;
+constexpr size_t max_images_per_region = 5;
 constexpr int64_t window_bytes = 128 * MiB;
-constexpr int64_t track_bytes = 640 * MiB;
+constexpr int64_t track_bytes = 768 * MiB;
 constexpr int64_t cpu_budget_ms = 16000; // 在内核 RLIMIT_CPU 硬熔断前干净退出。
 constexpr double preroll_seconds = 4;
 constexpr int max_width = 4096, max_height = 2160;

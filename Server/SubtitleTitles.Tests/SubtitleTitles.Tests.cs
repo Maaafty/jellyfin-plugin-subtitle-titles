@@ -20,6 +20,8 @@ public sealed class SubtitleRulesTests
         Assert.Equal("中日双语", TitleRules.FormatTitle(Language.Chinese, "zh,ja"));
         Assert.Equal("英语", TitleRules.FormatTitle(Language.Unknown, "en"));
         Assert.Equal("日语", TitleRules.FormatTitle(Language.Unknown, "ja"));
+        Assert.Equal("瑞典语", TitleRules.FormatTitle(Language.Unknown, "sv"));
+        Assert.Equal("土耳其语", TitleRules.FormatTitle(Language.Unknown, "tr"));
         Assert.Equal("简体中文 / 英语 / 日语", TitleRules.FormatTitle(Language.Simplified, "ja,zh,en"));
         // 兼容历史缓存仅有旧枚举、无 Languages 字段的记录。
         Assert.Equal("简英双语", TitleRules.FormatTitle(Language.SimplifiedEnglish, null));
@@ -43,6 +45,110 @@ public sealed class SubtitleRulesTests
         var (cues, effects) = Recognition.Ass(lines);
         Assert.Equal(15, cues.Count);
         Assert.Equal(AssEffects.Full, effects);
+    }
+
+    [Fact]
+    public void RecognitionAssDetectsOpKaraokeAndStyledSignsWithoutMarkingPlainFade()
+    {
+        // 场景1：仅在片头 OP 出现的 8 句卡拉 OK 特效 + 大量普通对白，应判为 Full
+        var opKaraoke = new List<string> { "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text" };
+        for (int i = 0; i < 8; i++)
+            opKaraoke.Add($"Dialogue: 0,0:00:{i * 3:D2}.00,0:00:{i * 3 + 2:D2}.00,OP,,0,0,0,,{{\\k40}}Op{{\\k30}}Line {i}");
+        for (int i = 0; i < 80; i++)
+            opKaraoke.Add($"Dialogue: 0,0:{i / 60 + 2:D2}:{i % 60:D2}.00,0:{i / 60 + 2:D2}:{i % 60 + 1:D2}.00,Default,,0,0,0,,Normal dialogue {i}");
+        Assert.Equal(AssEffects.Full, Recognition.Ass(opKaraoke).Effects);
+
+        // 场景2：6 处带定位与旋转/裁剪的屏幕排版字，应判为 Full
+        var signs = new List<string> { "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text" };
+        for (int i = 0; i < 6; i++)
+            signs.Add($"Dialogue: 0,0:0{i}:10.00,0:0{i}:14.00,Sign,,0,0,0,,{{\\pos(420,180)\\frz-12}}Station {i}");
+        Assert.Equal(AssEffects.Full, Recognition.Ass(signs).Effects);
+
+        // 场景3：仅有普通淡入淡出 \fad，不应误判为 Full
+        var plainFade = new List<string> { "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text" };
+        for (int i = 0; i < 20; i++)
+            plainFade.Add($"Dialogue: 0,0:00:{i * 2:D2}.00,0:00:{i * 2 + 1:D2}.00,Default,,0,0,0,,{{\\fad(100,100)}}Dialogue {i}");
+        Assert.Equal(AssEffects.Limited, Recognition.Ass(plainFade).Effects);
+    }
+
+    [Fact]
+    public void ShouldSkipBitmapLanguageSkipsExplicitNonCjkEnglishTracksOnly()
+    {
+        Assert.False(Recognition.ShouldSkipBitmapLanguage(null));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage(""));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("und"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("zh"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("zh-Hans"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("chi"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("eng"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("jpn"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("ara"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("rus"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("fre"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("kor"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("ger"));
+    }
+
+    [Fact]
+    public void TitleRulesDisambiguateStripsSharedTokensAtAnyPositionAndKeepsUniqueTracksClean()
+    {
+        // 不撞名：完全保持纯语言名，不附加原标题
+        var unique = TitleRules.Disambiguate([
+            (1, "简体中文", "中文(简)-[澄空学园][正式版]"),
+            (2, "英语", "English (SDH)"),
+        ]);
+        Assert.Equal("简体中文", unique[1]);
+        Assert.Equal("英语", unique[2]);
+
+        // 进击的巨人：前后缀均有公共块（中文、繁、正式版）
+        var aot = TitleRules.Disambiguate([
+            (2, "繁体中文", "中文(繁)-[動漫國字幕組×惡魔島字幕組][正式版]"),
+            (3, "繁体中文", "中文(繁)-[华盟字幕社][正式版]"),
+        ]);
+        Assert.Equal("繁体中文 · 動漫國字幕組×惡魔島字幕組", aot[2]);
+        Assert.Equal("繁体中文 · 华盟字幕社", aot[3]);
+
+        // 闻香识女人：公共前缀 TX-CHS + 括号内保留连字符
+        var scent = TitleRules.Disambiguate([
+            (6, "简体中文", "TX-CHS[GP-CCTV]"),
+            (8, "简体中文", "TX-CHS[GP-ZLHN]"),
+        ]);
+        Assert.Equal("简体中文 · GP-CCTV", scent[6]);
+        Assert.Equal("简体中文 · GP-ZLHN", scent[8]);
+
+        // 重复块在中间
+        var middle = TitleRules.Disambiguate([
+            (1, "简体中文", "[澄空学园] 简体中文 校对版"),
+            (2, "简体中文", "[漫游字幕组] 简体中文 正式版"),
+        ]);
+        Assert.Equal("简体中文 · 澄空学园 · 校对版", middle[1]);
+        Assert.Equal("简体中文 · 漫游字幕组 · 正式版", middle[2]);
+
+        // 标签顺序完全打乱
+        var reordered = TitleRules.Disambiguate([
+            (1, "简体中文", "[A组][简体][正式版]"),
+            (2, "简体中文", "[正式版][B组][简体]"),
+        ]);
+        Assert.Equal("简体中文 · A组", reordered[1]);
+        Assert.Equal("简体中文 · B组", reordered[2]);
+
+        // 无公共块（台对 / TVB粤对 / 日对）
+        var nexus = TitleRules.Disambiguate([
+            (6, "简体中文", "台对"),
+            (8, "简体中文", "TVB粤对"),
+            (9, "简体中文", "日对"),
+        ]);
+        Assert.Equal("简体中文 · 台对", nexus[6]);
+        Assert.Equal("简体中文 · TVB粤对", nexus[8]);
+        Assert.Equal("简体中文 · 日对", nexus[9]);
+
+        // 原标题全空：保持纯语言名，由客户端版本号兜底
+        var empty = TitleRules.Disambiguate([
+            (3, "繁体中文", null),
+            (5, "繁体中文", ""),
+        ]);
+        Assert.Equal("繁体中文", empty[3]);
+        Assert.Equal("繁体中文", empty[5]);
     }
 
     [Fact]
