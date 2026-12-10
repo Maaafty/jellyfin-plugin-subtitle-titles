@@ -14,11 +14,12 @@ internal static partial class Recognition
     private const double MinimumBitmapSupport = 2;
     private const double MinimumBitmapOutsidePeak = .55;
     private const long TextSampleThresholdBytes = 1L * 1024 * 1024 * 1024;
-    private const double TextSampleMinimumDurationSeconds = 25 * 60;
+    private const double TextSampleMinimumDurationSeconds = 20 * 60;
     private const double TextSampleWindowSeconds = 90;
-    private static readonly double[] PrimarySamplePositions = [0.12, 0.32, 0.52, 0.72, 0.88];
+    // 首窗覆盖片头（4%，约番剧第 1 分钟 OP / 电影第 4～5 分钟），其余均匀覆盖全片前中后段。
+    private static readonly double[] PrimarySamplePositions = [0.04, 0.26, 0.50, 0.74, 0.90];
     // 渐进补抽顺序：优先补前中后空档，每抽完一窗立即重判并早停。
-    private static readonly double[] ProgressiveOffsetPositions = [0.22, 0.62, 0.42, 0.82];
+    private static readonly double[] ProgressiveOffsetPositions = [0.15, 0.62, 0.38, 0.82];
 
     /// <summary>
     /// 首轮跳读抽样窗口（5 × 90 秒，覆盖前中后三段，大文件仅读约 6% 字节）。

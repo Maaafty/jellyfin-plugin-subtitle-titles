@@ -297,11 +297,10 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 cachedCount++;
                 continue;
             }
-            var decision = refresh is not null
-                ? new SeasonReuse.Decision(null, refresh)
-                : saved is { Reused: false, Languages: null }
-                    ? new SeasonReuse.Decision(null, "language list missing")
-                    : episode?.Suggest(stream, saved) ?? default;
+            var decision = saved is { Reused: false, Languages: null }
+                ? new SeasonReuse.Decision(null, "language list missing")
+                : episode?.Suggest(stream, refresh is not null ? null : saved)
+                    ?? (refresh is not null ? new SeasonReuse.Decision(null, refresh) : default);
             if (decision.Edit is { } inference)
             {
                 if (bitmap) inference = inference with { BitmapVersion = BitmapRecognitionVersion };

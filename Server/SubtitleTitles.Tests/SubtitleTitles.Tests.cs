@@ -178,7 +178,11 @@ public sealed class SubtitleRulesTests
     {
         const long gib = 1L * 1024 * 1024 * 1024;
         Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: gib - 1));
-        Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 1400, fileBytes: 10 * gib));
+        Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 1100, fileBytes: 10 * gib));
+        // 24 分钟高码率蓝光动漫单集应启用抽样且首窗覆盖 OP 区域
+        var anime = Recognition.TextSampleWindows(durationSeconds: 24 * 60, fileBytes: 3 * gib);
+        Assert.Equal(5, anime.Length);
+        Assert.True(anime[0].StartSeconds < 90);
 
         var primary = Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: 40 * gib);
         Assert.Equal(5, primary.Length);
