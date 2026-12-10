@@ -5,6 +5,7 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
 internal readonly record struct BitmapLine(double Confidence, string Text);
 internal readonly record struct BitmapImage(int Segment, BitmapLine[] Lines);
+internal readonly record struct BitmapSampleResult(BitmapImage[] Images, AssEffects Effects);
 
 internal sealed class BundledTools(string pluginDirectory)
 {
@@ -42,7 +43,7 @@ internal sealed class BundledTools(string pluginDirectory)
     internal Task<string> PredictLanguages(string input, CancellationToken ct) =>
         Run("fasttext", ["predict-prob", Path.Combine(_root, "lid.176.ftz"), input, "1"], ct);
 
-    internal Task<BitmapImage[]> ReadBitmap(string path, int index, double seconds, CancellationToken ct)
+    internal Task<BitmapSampleResult> ReadBitmap(string path, int index, double seconds, CancellationToken ct)
     {
         var track = index.ToString(CultureInfo.InvariantCulture);
         var duration = seconds.ToString(CultureInfo.InvariantCulture);
@@ -50,7 +51,7 @@ internal sealed class BundledTools(string pluginDirectory)
         return RunBitmap([path, track, duration, models], ct);
     }
 
-    internal Task<BitmapImage[]> ReadDiscBitmap(string path, int playlist, int pid, double seconds, CancellationToken ct)
+    internal Task<BitmapSampleResult> ReadDiscBitmap(string path, int playlist, int pid, double seconds, CancellationToken ct)
     {
         var title = playlist.ToString(CultureInfo.InvariantCulture);
         var track = pid.ToString(CultureInfo.InvariantCulture);
@@ -59,17 +60,23 @@ internal sealed class BundledTools(string pluginDirectory)
         return RunBitmap(["--bluray", path, title, track, duration, models], ct);
     }
 
-    internal static BitmapImage[] ParseBitmap(string output)
+    internal static BitmapSampleResult ParseBitmap(string output)
     {
         var remaining = output.AsSpan();
         var images = new List<BitmapImage>();
         var lines = new List<BitmapLine>();
+        var effects = AssEffects.None;
         while (!remaining.IsEmpty)
         {
             int end = remaining.IndexOf('\f');
             var block = (end < 0 ? remaining : remaining[..end]).Trim();
             remaining = end < 0 ? default : remaining[(end + 1)..];
             if (block.IsEmpty) continue;
+            if (block.SequenceEqual("#effects:full"))
+            {
+                effects = AssEffects.Full;
+                continue;
+            }
             int newline = block.IndexOf('\n');
             if (newline < 0 || !int.TryParse(block[..newline].TrimEnd('\r'), NumberStyles.None,
                 CultureInfo.InvariantCulture, out var segment))
@@ -90,10 +97,10 @@ internal sealed class BundledTools(string pluginDirectory)
             images.Add(new BitmapImage(segment, lines.ToArray()));
             lines.Clear();
         }
-        return images.ToArray();
+        return new(images.ToArray(), effects);
     }
 
-    private async Task<BitmapImage[]> RunBitmap(string[] args, CancellationToken ct)
+    private async Task<BitmapSampleResult> RunBitmap(string[] args, CancellationToken ct)
     {
         var output = await Tool.Run(Executable("bitmap-ocr"), args, ct, TimeSpan.FromSeconds(90),
             Path.Combine(_root, "lib")).ConfigureAwait(false);

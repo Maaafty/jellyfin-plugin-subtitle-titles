@@ -212,7 +212,7 @@ public sealed class PreviewController(
     internal static string? DescribeEffects(string? codec, AssEffects? effect) => ScanTask.SubtitleFormat(codec) switch
     {
         "ass" => effect?.ToString() ?? "NotChecked",
-        "sup" or "dvd" or "dvb" or "xsub" => "NotChecked",
+        "sup" or "dvd" or "dvb" or "xsub" => effect == AssEffects.Full ? "Full" : "NotChecked",
         _ => null,
     };
 

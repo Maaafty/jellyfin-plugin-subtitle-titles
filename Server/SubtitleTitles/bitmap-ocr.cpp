@@ -702,6 +702,43 @@ struct Region {
     size_t images = 0;
 };
 
+struct AnimationTracker {
+    double last_pts = -1.;
+    size_t run = 0;
+    size_t short_gaps = 0;
+    size_t bursts = 0;
+
+    void reset_stream() {
+        last_pts = -1.;
+        run = 0;
+    }
+
+    void observe(double pts) {
+        if (pts < 0.) return;
+        if (last_pts >= 0.) {
+            const double dt = pts - last_pts;
+            // 逐帧淡入淡出 / 位移 / 标题动画会在 <=120ms 内连续刷新显示帧；普通官方字幕几乎永远不会出现。
+            if (dt > 0.001 && dt <= 0.12) {
+                ++short_gaps;
+                ++run;
+                if (run == 3) ++bursts;
+            } else if (dt > 0.12 || dt < -0.001) {
+                run = 0;
+            }
+        }
+        last_pts = pts;
+    }
+
+    bool confirmed() const { return bursts >= 2 && short_gaps >= 12; }
+};
+
+bool is_animation_display_packet(const AVPacket* packet, AVCodecID codec_id) {
+    if (!packet || !packet->data || packet->size <= 0) return false;
+    // PGS 中 0x15 为 ODS 图像对象段（清屏帧只有 PCS+END 无 ODS），精确对应有画面内容的显示帧。
+    if (codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE) return packet->data[0] == 0x15;
+    return packet->size > 64;
+}
+
 int scan(AVFormatContext* fmt, AVStream* stream, BlurayReader* bluray, int pid,
          OcrEngine& ocr, Limits& limits, double duration, bool raw_sup) {
     AVPacket* packet = av_packet_alloc();
@@ -711,6 +748,7 @@ int scan(AVFormatContext* fmt, AVStream* stream, BlurayReader* bluray, int pid,
         ? 0 : fmt->start_time / double(AV_TIME_BASE);
     std::unordered_set<std::string> seen;
     std::array<Region, region_count> regions{};
+    AnimationTracker anim;
     size_t attempts = 0, visited = 0, readable = 0;
     size_t subtitle_packets = 0;
     double prior_end = 0;
@@ -738,6 +776,7 @@ int scan(AVFormatContext* fmt, AVStream* stream, BlurayReader* bluray, int pid,
         auto read_window = [&](AVFormatContext* input, AVStream* target, const BlurayClip* clip) {
             auto decoder = open_decoder(target);
             if (!decoder) return Result::paused;
+            anim.reset_stream();
             while (Limits::cpu_ms() < cpu_end && !limits.exhausted && regions[region].images < max_images_per_region) {
                 const auto read = av_read_frame(input, packet);
                 if (read < 0) return read == AVERROR_EOF && !limits.exhausted ? Result::eof : Result::paused;
@@ -752,7 +791,10 @@ int scan(AVFormatContext* fmt, AVStream* stream, BlurayReader* bluray, int pid,
                 if (selected && !stop && !quiet && (clip || at < 0 || at >= from - preroll_seconds)) {
                     const bool keep = at >= from && at < until && (!clip ||
                         (at >= clip->start / double(bluray_clock) && at < clip->end / double(bluray_clock)));
-                    if (keep) ++subtitle_packets;
+                    if (keep) {
+                        ++subtitle_packets;
+                        if (is_animation_display_packet(packet, target->codecpar->codec_id)) anim.observe(at);
+                    }
                     Subtitle sub;
                     if (decode(decoder.get(), sub) && keep
                         && recognize(ocr, sub.data, seen, limits, region, readable)) {
@@ -821,17 +863,20 @@ int scan(AVFormatContext* fmt, AVStream* stream, BlurayReader* bluray, int pid,
         if (!decoder) return 3;
         ++attempts;
         ++visited;
+        anim.reset_stream();
         while (Limits::cpu_ms() < cpu_budget_ms && av_read_frame(fmt, packet) >= 0) {
             Subtitle sub;
             const bool display = decode(decoder.get(), sub);
             av_packet_unref(packet);
             if (!display || sub.data.pts == AV_NOPTS_VALUE) continue;
             const double at = sub.data.pts / double(AV_TIME_BASE);
+            if (sub.data.num_rects > 0 && at <= 360.) anim.observe(at);
             if (at >= regions.back().probe_end) break;
             for (size_t i = 0; i < regions.size(); ++i) {
                 const auto& r = regions[i];
                 if (at < r.from || at >= r.probe_end || r.images >= max_images_per_region) continue;
                 ++subtitle_packets;
+                if (sub.data.num_rects > 0 && at > 360.) anim.observe(at);
                 if (recognize(ocr, sub.data, seen, limits, i, readable)) ++regions[i].images;
                 break;
             }
@@ -859,11 +904,72 @@ int scan(AVFormatContext* fmt, AVStream* stream, BlurayReader* bluray, int pid,
                 seek_window(i, start, r.end, cpu_budget_ms, true);
             }
         }
+
+        // 若全片 7 点抽样尚未确认特效动画，轻量扫描片头 0~6 分钟纯包时间戳（不解码、不 OCR），命中即早停。
+        if (!anim.confirmed() && duration >= 120.) {
+            const double intro_until = std::min(duration, 360.);
+            const int64_t intro_cpu_end = std::min<int64_t>(cpu_budget_ms + 2500, Limits::cpu_ms() + 2500);
+            const int64_t saved_total = limits.total;
+            limits.total = std::max<int64_t>(saved_total, 256 * MiB);
+            limits.remaining = 256 * MiB;
+            limits.exhausted = false;
+            auto scan_intro_packets = [&](AVFormatContext* input, AVStream* target, const BlurayClip* clip) {
+                anim.reset_stream();
+                while (Limits::cpu_ms() < intro_cpu_end && !limits.exhausted && !anim.confirmed()) {
+                    const auto read = av_read_frame(input, packet);
+                    if (read < 0) break;
+                    limits.pace();
+                    const bool selected = packet->stream_index == target->index;
+                    const auto pts = packet->pts == AV_NOPTS_VALUE ? packet->dts : packet->pts;
+                    const auto base = input->streams[packet->stream_index]->time_base;
+                    const auto at = pts == AV_NOPTS_VALUE ? -1. : clip ? clip->time(pts, base) : pts * av_q2d(base) - origin;
+                    const bool stop = at >= intro_until && (selected || at >= intro_until + 2);
+                    if (selected && !stop && at >= 0. && at < intro_until
+                        && (!clip || (at >= clip->start / double(bluray_clock) && at < clip->end / double(bluray_clock)))
+                        && is_animation_display_packet(packet, target->codecpar->codec_id)) {
+                        anim.observe(at);
+                    }
+                    av_packet_unref(packet);
+                    if (stop) break;
+                }
+            };
+            if (!bluray) {
+                if (av_seek_frame(fmt, -1, static_cast<int64_t>(origin * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD) >= 0)
+                    scan_intro_packets(fmt, stream, nullptr);
+            } else {
+                const auto& clips = bluray->clips;
+                for (auto it = clips.begin(); it != clips.end() && !anim.confirmed() && !limits.exhausted
+                     && Limits::cpu_ms() < intro_cpu_end; ++it) {
+                    if (it->start / double(bluray_clock) >= intro_until) break;
+                    if (!it->has_pid || it->first_byte == it->end_byte || it->start == it->end) continue;
+                    const auto pos = bd_seek_playitem(bluray->disc.get(), static_cast<unsigned>(it - clips.begin()));
+                    if (pos < 0 || static_cast<uint64_t>(pos) < it->first_byte || static_cast<uint64_t>(pos) >= it->end_byte) continue;
+                    BluraySlice slice{*bluray, it->end_byte};
+                    std::unique_ptr<AVIOContext, decltype(&close_bluray_io)> input_io(nullptr, close_bluray_io);
+                    AVIOContext* io = nullptr;
+                    auto input = open_bluray_input(slice, &io);
+                    input_io.reset(io);
+                    if (!input || limits.exhausted) continue;
+                    AVStream* target = nullptr;
+                    for (unsigned j = 0; j < input->nb_streams; ++j) {
+                        auto* candidate = input->streams[j];
+                        if (candidate->id == pid && candidate->codecpar->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
+                            target = candidate;
+                            break;
+                        }
+                    }
+                    if (target) scan_intro_packets(input.get(), target, &*it);
+                }
+            }
+            limits.total = std::min(saved_total, limits.total);
+        }
     }
+    if (anim.confirmed()) std::printf("#effects:full\f");
     size_t productive = 0;
     for (const auto& r : regions) productive += r.images > 0;
-    std::fprintf(stderr, "bitmap OCR (PP-OCRv5): %zu images, %zu readable, %zu productive regions, %zu subtitle packets, %zu/%zu windows, %lld bytes, %lld CPU ms\n",
-                 seen.size(), readable, productive, subtitle_packets, visited, attempts, static_cast<long long>(track_bytes - limits.total),
+    std::fprintf(stderr, "bitmap OCR (PP-OCRv5): %zu images, %zu readable, %zu productive regions, %zu subtitle packets, %zu/%zu windows, anim bursts=%zu short_gaps=%zu, %lld bytes, %lld CPU ms\n",
+                 seen.size(), readable, productive, subtitle_packets, visited, attempts, anim.bursts, anim.short_gaps,
+                 static_cast<long long>(track_bytes - limits.total),
                  static_cast<long long>(Limits::cpu_ms()));
     return visited ? 0 : 3;
 }

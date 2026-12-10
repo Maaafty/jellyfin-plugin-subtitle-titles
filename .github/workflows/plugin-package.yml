@@ -50,13 +50,13 @@ jobs:
             -v "$PWD/.github/verify-ocr.sh:/verify-ocr.sh:ro" \
             debian:bookworm-slim /bin/bash /verify-ocr.sh
 
-          curl -fsSL --retry 3 "$RELEASES/v1.16.0/manifest.json" -o "$RUNNER_TEMP/previous-manifest.json"
+          curl -fsSL --retry 3 "$RELEASES/v1.16.1/manifest.json" -o "$RUNNER_TEMP/previous-manifest.json"
           archive="mafty-subtitle-titles-$version-linux-x64.zip"
           source_tar="mafty-subtitle-titles-$version-linux-x64-dependency-sources.tar"
           jq -e --arg version "$version.0" --arg url "$RELEASES/v$version/$archive" \
             --arg checksum "$(md5sum "release/$archive" | cut -d' ' -f1)" --arg timestamp "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-            --arg changelog "Improve bitmap sampling to 7 timeline windows, fix single-region bilingual song lyrics vetoing monolingual tracks, skip explicit non-CJK/English bitmap tracks, refine ASS Full effects detection for anime OP/ED karaoke and styled signs, and automatically strip shared tokens across colliding subtitle titles on the server. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
-            'if .[0].versions[0].version == "1.16.0.0" and ([.[0].versions[].version] | index($version) | not) then
+            --arg changelog "Add zero-OCR PGS frame-animation effects detection (0-6 min intro early-stop packet scan + 7-point timeline burst tracking) so animated PGS effects tracks on MKV and Blu-ray ISO expose Full effects alongside ASS tracks. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
+            'if .[0].versions[0].version == "1.16.1.0" and ([.[0].versions[].version] | index($version) | not) then
                 .[0].versions |= ([{version: $version, targetAbi: .[0].targetAbi, sourceUrl: $url, checksum: $checksum, timestamp: $timestamp, changelog: $changelog}] + .)
              else error("unexpected baseline catalog") end' "$RUNNER_TEMP/previous-manifest.json" > release/manifest.json
       - uses: actions/upload-artifact@v4

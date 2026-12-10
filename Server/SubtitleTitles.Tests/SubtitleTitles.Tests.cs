@@ -152,6 +152,19 @@ public sealed class SubtitleRulesTests
     }
 
     [Fact]
+    public void BundledToolsParseBitmapRecognizesEffectsMarkerAlongsideOcrBlocks()
+    {
+        const string output = "0\n98\t你好世界\n\f2\n95\tHello World\n\f#effects:full\f";
+        var parsed = BundledTools.ParseBitmap(output);
+        Assert.Equal(2, parsed.Images.Length);
+        Assert.Equal(AssEffects.Full, parsed.Effects);
+
+        var plain = BundledTools.ParseBitmap("0\n98\t你好世界\n\f");
+        Assert.Single(plain.Images);
+        Assert.Equal(AssEffects.None, plain.Effects);
+    }
+
+    [Fact]
     public void BundledToolsResolvesLinuxX64AndArm64Only()
     {
         Assert.Equal("linux-x64", BundledTools.RuntimeFolderFor(isLinux: true, Architecture.X64));

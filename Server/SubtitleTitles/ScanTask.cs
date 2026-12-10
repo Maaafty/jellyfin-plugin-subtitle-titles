@@ -26,8 +26,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     internal const string StateDirectory = "mafty-subtitle-titles";
     internal const string TaskKey = "MaftySubtitleTitles";
     private const int BitmapEvidenceVersion = 2;
-    private const int PreviousBitmapRecognitionVersion = 5;
-    private const int BitmapRecognitionVersion = 6;
+    private const int PreviousBitmapRecognitionVersion = 6;
+    private const int BitmapRecognitionVersion = 7;
     private const int AssEffectsVersion = 2;
 
     internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null, string? SourceIssue = null);
@@ -333,18 +333,18 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                     }
                     try
                     {
-                        var images = disc is null
+                        var sampled = disc is null
                             ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index, duration, ct).ConfigureAwait(false)
                             : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index), duration, ct).ConfigureAwait(false);
-                        var (detected, languages) = await Recognition.DetectBitmap(images, tools, work, ct).ConfigureAwait(false);
+                        var (detected, languages) = await Recognition.DetectBitmap(sampled.Images, tools, work, ct).ConfigureAwait(false);
                         if (languages.Length == 0)
                         {
                             edits.Add(new TrackEdit(input.Stream.Index, input.Stream.Codec, null,
-                                Language.Unknown, AssEffects.None, Languages: "", BitmapInconclusive: true,
+                                Language.Unknown, sampled.Effects, Languages: "", BitmapInconclusive: true,
                                 BitmapVersion: BitmapRecognitionVersion));
                             log.LogInformation("Bitmap subtitle inconclusive: {Title} track {Track} – sampled evidence insufficient", title, input.Stream.Index);
                         }
-                        else AddEdit(input.Stream, detected, AssEffects.None, languages, BitmapRecognitionVersion);
+                        else AddEdit(input.Stream, detected, sampled.Effects, languages, BitmapRecognitionVersion);
                     }
                     catch (Exception ex) when (IsScanError(ex))
                     {
@@ -561,10 +561,9 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         if (saved is null) return null;
         if (IsBitmap(input))
         {
-            // 升级至 7 点位图采样与单段歌词修复后，之前未定论或简繁未分的位图轨道会自动重扫一次。
-            if (saved.BitmapVersion < BitmapRecognitionVersion
-                && (saved.BitmapInconclusive || ShouldReviewBitmapScript(saved.Language, saved.Languages)))
-                return "PP-OCRv5 bitmap recognition upgrade";
+            // 升级至 PGS 动画特效探测与 7 点采样后，旧版本未刷新过的位图轨自动重扫一次以补齐特效标记。
+            if (saved.BitmapVersion < BitmapRecognitionVersion)
+                return "PP-OCRv5 bitmap effects and 7-point upgrade";
             return CurrentBitmapResult(saved, mkv && !input.Stream.IsExternal) ? null : "bitmap evidence version changed";
         }
         // ASS 特效门槛升级后，仅对历史标为 Limited 且尚未按新版判定的 ASS 轨重新判定一次。
