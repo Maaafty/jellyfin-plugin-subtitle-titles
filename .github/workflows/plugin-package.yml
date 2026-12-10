@@ -6,10 +6,17 @@ on:
       - 'Server/SubtitleTitles/**'
       - 'Server/SubtitleTitles.Tests/**'
       - '.github/workflows/plugin-package.yml'
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Upload release assets to GitHub Release v<Version>'
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   package:
@@ -31,11 +38,13 @@ jobs:
           PY
           node --check /tmp/mreel-settings.js
       - name: Package with the unchanged v1.11.0 native runtime
+        id: pack
         env:
           RELEASES: https://github.com/${{ github.repository }}/releases/download
         run: |
           set -euo pipefail
           version=$(python3 -c 'import xml.etree.ElementTree as E; print(E.parse("Server/SubtitleTitles/SubtitleTitles.csproj").findtext(".//Version"))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           old="$RELEASES/v1.11.0"
           name="mafty-subtitle-titles-$version"
           archive="$name-linux-x64.zip"
@@ -63,3 +72,15 @@ jobs:
           name: jellyfin-release
           path: release/
           if-no-files-found: error
+      - name: Upload assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.pack.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* --target "${{ github.sha }}" --title "mReel Media Inspector $tag"
+          fi
