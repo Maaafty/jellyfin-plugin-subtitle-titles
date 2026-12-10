@@ -121,3 +121,4 @@ while read -r package; do
 done < <(sort -u "$packages")
 mapfile -t sources < <(cut -f3,4 "$out/licenses/packages.tsv" | sort -u | tr '\t' '=')
 apt-get -qq source --print-uris "${sources[@]}" > "/out/source-uris-$runtime"
+chmod -R a+rwX /out/runtime "/out/source-uris-$runtime"
