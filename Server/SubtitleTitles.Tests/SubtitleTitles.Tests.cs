@@ -124,13 +124,13 @@ public sealed class SubtitleRulesTests
         Assert.Equal("简体中文 · TVB粤对", nexus[8]);
         Assert.Equal("简体中文 · 日对", nexus[9]);
 
-        // 原标题全空：保持纯语言名，由客户端版本号兜底
+        // 原标题全空或无有效区分：服务端直接按轨序补齐「· 版本 1 / · 版本 2」，确保插件抽屉与客户端展示最终唯一标题
         var empty = TitleRules.Disambiguate([
             (3, "繁体中文", null),
             (5, "繁体中文", ""),
         ]);
-        Assert.Equal("繁体中文", empty[3]);
-        Assert.Equal("繁体中文", empty[5]);
+        Assert.Equal("繁体中文 · 版本 1", empty[3]);
+        Assert.Equal("繁体中文 · 版本 2", empty[5]);
     }
 
     [Fact]

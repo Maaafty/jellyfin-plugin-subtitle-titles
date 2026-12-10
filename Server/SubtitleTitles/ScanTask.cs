@@ -177,9 +177,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         Guid? imageId = poster.HasImage(ImageType.Primary) ? poster.Id : null;
         bool emitted = false;
 
+        var discStore = new DiscEditionStore(paths.DataPath);
         await ScanCoordinator.WithSubtitleLockAsync(id, async () =>
         {
             bool isDisc = DiscVolume.IsDisc(path);
+            if (isDisc)
+            {
+                await ProbeDiscForSourceAsync(discStore, posterId, id, imageId, item.Name, path, doneItems, totalItems, ct).ConfigureAwait(false);
+            }
             if (!File.Exists(path) && !isDisc)
             {
                 if (Streams(id).Any(stream => stream.Type == MediaStreamType.Subtitle))
@@ -203,6 +208,49 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             }
         }, ct).ConfigureAwait(false);
         return emitted;
+
+        async Task ProbeDiscForSourceAsync(DiscEditionStore store, Guid discPosterId, Guid discSourceId, Guid? discImageId,
+            string discTitle, string discPath, int discDone, int discTotal, CancellationToken discCt)
+        {
+            var fileName = Path.GetFileName(discPath);
+            string? bestDv = null;
+            string discState = "no-dv";
+            int probed = 0;
+            try
+            {
+                await ScanCoordinator.WithDiscLockAsync(discSourceId, () =>
+                    store.Scan(encoder.ProbePath, discPath, discSourceId, (playlist, status, profile, layer) =>
+                    {
+                        probed++;
+                        if (probed == 1)
+                            ScanProgressHub.ItemStarted("disc", discPosterId, discSourceId, discImageId, discTitle, fileName, 0, discDone, discTotal, "discProbe");
+                        log.LogInformation("Blu-ray result: {Title} [{File}, source {SourceId}, {Playlist}] – {Status}, Dolby Vision profile {Profile} ({Layer})",
+                            discTitle, fileName, discSourceId, playlist, status, profile, layer ?? "—");
+                        if (status == "confirmed")
+                        {
+                            discState = "dv";
+                            bestDv = profile is int pf ? (string.IsNullOrEmpty(layer) ? $"DV P{pf}" : $"DV P{pf} {layer}") : "DV";
+                        }
+                        else if (status == "failed" && discState != "dv") discState = "failed";
+                        else if (status == "unknown" && discState == "no-dv") discState = "unknown";
+                        ScanProgressHub.TrackDone("disc", discPosterId, discSourceId, discTitle, fileName, null, probed, probed, "BD",
+                            bestDv ?? (status == "no-enhancement-layer" ? "无杜比视界增强层" : status), null, status, detail: playlist);
+                    }, discCt), discCt).ConfigureAwait(false);
+                if (probed > 0)
+                {
+                    ScanProgressHub.ItemDone("disc", discPosterId, discSourceId, discImageId, discTitle, fileName,
+                        discDone + 1, discTotal, discState: discState, dolbyVisionLabel: bestDv);
+                    emitted = true;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "Blu-ray probe failed: {Title} [{File}, source {SourceId}]", discTitle, fileName, discSourceId);
+                ScanProgressHub.ItemDone("disc", discPosterId, discSourceId, discImageId, discTitle, fileName,
+                    discDone + 1, discTotal, discState: "failed", detail: ex.Message);
+                emitted = true;
+            }
+        }
 
         async Task RecordSourceIssue(string issue)
         {

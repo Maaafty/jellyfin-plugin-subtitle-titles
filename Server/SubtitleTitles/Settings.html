@@ -21,7 +21,6 @@
             </select>
             <button is="emby-button" type="button" class="raised maftySettingsToggle" data-copy="settingsBtn"></button>
             <button is="emby-button" type="button" class="raised button-submit maftyRun" data-copy="run"></button>
-            <button is="emby-button" type="button" class="raised maftyDiscRun" data-copy="discRun"></button>
             <button is="emby-button" type="button" class="raised maftyRefresh" data-copy="refresh"></button>
           </div>
         </header>
@@ -191,7 +190,6 @@
         </div>
         <div class="maftyDrawerActions">
           <button is="emby-button" type="button" class="raised button-submit maftyScanSource" data-copy="scanThis"></button>
-          <button is="emby-button" type="button" class="raised maftyScanDiscSource" data-copy="scanDiscThis"></button>
           <span class="maftyActionStatus" role="status"></span>
         </div>
       </div>
@@ -797,28 +795,105 @@
     .maftySubtitleTitlesPage .maftyDiscStatus { font-size: .82em; color: var(--m-muted); }
 
     .maftySubtitleTitlesPage .maftyDisc {
-      padding: .85em .95em;
-      border-radius: 10px;
-      border: 1px solid rgba(56, 189, 248, .28);
-      background: rgba(14, 116, 144, .09);
+      padding: .95em 1em;
+      border-radius: 12px;
+      border: 1px solid rgba(56, 189, 248, .30);
+      background: linear-gradient(145deg, rgba(14, 116, 144, .14), rgba(255, 255, 255, .02));
+      display: flex;
+      flex-direction: column;
+      gap: .7em;
     }
+    .maftySubtitleTitlesPage .maftyDiscHero {
+      padding: .75em .88em;
+      border-radius: 10px;
+      background: rgba(0, 0, 0, .28);
+      border: 1px solid var(--m-border);
+      display: flex;
+      flex-direction: column;
+      gap: .65em;
+    }
+    .maftySubtitleTitlesPage .maftyDiscHeroTop {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: .7em;
+      flex-wrap: wrap;
+    }
+    .maftySubtitleTitlesPage .maftyDiscHeroTitle { font-size: 1.04em; font-weight: 700; color: #fff; }
+    .maftySubtitleTitlesPage .maftyDiscHeroTitle.is-dv { color: #7dd3fc; }
+    .maftySubtitleTitlesPage .maftyDiscHeroDesc { font-size: .78em; color: var(--m-muted); margin-top: .18em; }
+    .maftySubtitleTitlesPage .maftyDiscSpecs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: .5em;
+    }
+    .maftySubtitleTitlesPage .maftyDiscSpecCell {
+      padding: .46em .6em;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, .04);
+      border: 1px solid rgba(255, 255, 255, .07);
+      display: flex;
+      flex-direction: column;
+      gap: .14em;
+    }
+    .maftySubtitleTitlesPage .maftyDiscSpecLabel { font-size: .7em; color: var(--m-dim); }
+    .maftySubtitleTitlesPage .maftyDiscSpecValue { font-size: .84em; font-weight: 600; color: rgba(255, 255, 255, .92); font-variant-numeric: tabular-nums; }
     .maftySubtitleTitlesPage .maftyDiscGroupTitle {
-      margin: .65em 0 .35em;
-      font-size: .78em;
+      margin: .25em 0 .1em;
+      font-size: .76em;
       font-weight: 600;
       color: var(--m-muted);
-      text-transform: uppercase;
-      letter-spacing: .04em;
+      letter-spacing: .03em;
     }
     .maftySubtitleTitlesPage .maftyDiscEdition {
-      padding: .62em .75em;
-      border-radius: 8px;
+      padding: .7em .82em;
+      border-radius: 9px;
       border: 1px solid var(--m-border);
-      background: rgba(0, 0, 0, .22);
+      background: rgba(0, 0, 0, .24);
       margin-bottom: .45em;
+      display: flex;
+      flex-direction: column;
+      gap: .45em;
     }
-    .maftySubtitleTitlesPage .maftyDiscEditionTop { display: flex; flex-wrap: wrap; align-items: center; gap: .45em; }
-    .maftySubtitleTitlesPage .maftyDiscMeta { margin-top: .3em; font-size: .8em; color: var(--m-muted); line-height: 1.45; }
+    .maftySubtitleTitlesPage .maftyDiscEditionTop {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: .5em;
+      flex-wrap: wrap;
+    }
+    .maftySubtitleTitlesPage .maftyDiscEditionLeft { display: flex; align-items: center; gap: .45em; flex-wrap: wrap; min-width: 0; }
+    .maftySubtitleTitlesPage .maftyDiscEditionName { font-size: .92em; font-weight: 700; }
+    .maftySubtitleTitlesPage .maftyDiscEditionMeta { font-size: .78em; color: var(--m-muted); font-variant-numeric: tabular-nums; }
+    .maftySubtitleTitlesPage .maftyAudioTags { display: flex; flex-wrap: wrap; gap: .32em; }
+    .maftySubtitleTitlesPage .maftyAudioTag {
+      display: inline-block;
+      padding: .14em .48em;
+      border-radius: 6px;
+      font-size: .72em;
+      background: rgba(255, 255, 255, .07);
+      color: rgba(255, 255, 255, .86);
+      border: 1px solid rgba(255, 255, 255, .08);
+      font-variant-numeric: tabular-nums;
+    }
+    .maftySubtitleTitlesPage .maftyDiscFold {
+      border: 1px solid var(--m-border);
+      border-radius: 9px;
+      background: rgba(0, 0, 0, .18);
+      padding: .45em .65em;
+    }
+    .maftySubtitleTitlesPage .maftyDiscFold > summary {
+      cursor: pointer;
+      font-size: .8em;
+      font-weight: 600;
+      color: var(--m-muted);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .maftySubtitleTitlesPage .maftyDiscFold > summary::-webkit-details-marker { display: none; }
+    .maftySubtitleTitlesPage .maftyDiscFoldBody { margin-top: .55em; }
 
     /* 轨道清单卡片 */
     .maftySubtitleTitlesPage .maftyTrackList { display: flex; flex-direction: column; gap: .48em; }
@@ -904,17 +979,15 @@
       autoScan: ['Automatically scan new or updated library items', '新片入库或更新后自动增量扫描'],
       autoScanHelp: ['Off by default. Waits briefly after Jellyfin updates an item, then scans only that item.', '默认关闭。新片入库防抖后仅增量识别该条目。'],
       save: ['Save settings', '保存设置'],
-      run: ['Run subtitle scan', '运行字幕扫描'],
-      discRun: ['Inspect Blu-ray', '识别蓝光版本'],
+      run: ['Start scan', '开始扫描'],
       refresh: ['Refresh', '刷新'],
-      scanThis: ['Scan subtitles', '扫描此片字幕'],
-      scanDiscThis: ['Scan Blu-ray', '探测此盘规格'],
-      actionRunning: ['Running on this source…', '正在扫描当前片源…'],
+      scanThis: ['Rescan', '重新扫描'],
+      actionRunning: ['Scanning this source…', '正在扫描当前片源…'],
       actionDone: ['Updated.', '已更新。'],
       actionFailed: ['Failed', '处理失败'],
       showFeed: ['Show recent activity', '查看最近记录'],
       hideFeed: ['Hide activity', '收起记录'],
-      liveOverallSub: ['Subtitle scan progress', '字幕扫描总进度'],
+      liveOverallSub: ['Media scan progress', '媒体扫描总进度'],
       liveOverallDisc: ['Blu-ray scan progress', '蓝光探测总进度'],
       liveIdleCurrent: ['Waiting for next item…', '等待处理下一部影片…'],
       liveFinished: ['Scan completed', '本轮扫描已结束'],
@@ -958,20 +1031,32 @@
       noTracks: ['No subtitle tracks found in this source.', '当前片源不包含字幕轨道。'],
       noSubtitleResult: ['Not yet scanned — click "Scan subtitles" above.', '尚未扫描 — 可点击上方「扫描此片字幕」立即识别。'],
       trackCount: ['Subtitle tracks', '字幕轨道'],
-      discEditions: ['Blu-ray editions & specs', '蓝光版本与规格'],
+      discEditions: ['Blu-ray disc specs', '蓝光原盘规格'],
       discNoPlaylists: ['No usable Blu-ray playlists were found.', '未找到可用的蓝光播放列表。'],
       discPlaylistCount: ['playlists', '个播放列表'],
-      discEvidenced: ['Editions with disc evidence', '有光盘证据的正片版本'],
+      discEvidenced: ['Main feature editions', '正片版本'],
       discCandidates: ['Other playlist candidates', '其他候选播放列表'],
-      discAuthored: ['Authored metadata', '光盘制作清单'],
-      discNavigation: ['HDMV navigation', 'HDMV 导航'],
-      discCandidate: ['Candidate', '候选列表'],
+      discAuthored: ['Disc menu', '官方菜单'],
+      discNavigation: ['HDMV nav', '导航入口'],
+      discCandidate: ['Candidate', '候选'],
+      discMainPlaylist: ['Main playlist', '主播放列表'],
+      discDuration: ['Duration', '正片时长'],
+      discAudioSummary: ['Audio tracks', '原盘音轨'],
       discChapters: ['chapters', '章'],
-      discSubtitles: ['subtitles', '条字幕'],
+      discSubtitles: ['disc subs', '条原盘字幕'],
+      discTracksUnit: ['tracks', '条'],
+      discDvFelDesc: ['Full dual-layer enhancement (full Blu-ray Dolby Vision)', '双层完整增强层 · 满血原盘杜比视界'],
+      discDvMelDesc: ['Minimum enhancement layer Dolby Vision', '双层最小增强层 · 杜比视界'],
+      discDvGenericDesc: ['Dolby Vision confirmed on main playlist', '主播放列表已确认杜比视界'],
+      discNoDvTitle: ['Standard Blu-ray (No DV enhancement)', '无杜比视界增强层'],
+      discNoDvDesc: ['Standard HDR10 / SDR Blu-ray video stream', '标准 HDR10 / 蓝光视频流，不含杜比视界增强层'],
+      discPendingTitle: ['Not yet probed', '尚未探测蓝光规格'],
+      discPendingDesc: ['Click "Rescan" above to inspect playlists and Dolby Vision.', '点击上方「重新扫描」即可探测杜比视界与播放列表。'],
       discConfirmed: ['Dolby Vision Profile', '杜比视界 Profile'],
       discUnconfirmed: ['Dolby Vision unconfirmed', '无法确认杜比视界'],
-      discNoEnhancement: ['No Dolby Vision enhancement layer', '无杜比视界增强层'],
-      discFailed: ['Playlist probe failed', '播放列表探测失败'],
+      discNoEnhancement: ['No DV enhancement', '无 DV 增强层'],
+      discFailed: ['Probe failed', '探测失败'],
+      mediaScanLabel: ['Media scan', '媒体扫描'],
       detected: ['Identified', '已识别'],
       insufficient: ['Insufficient', '证据不足'],
       skipped: ['Skipped', '已跳过'],
@@ -1043,7 +1128,6 @@
       const saveButton = $q('.maftySave');
       const statusNode = $q('.maftyStatus');
       const runBtn = $q('.maftyRun');
-      const discRunBtn = $q('.maftyDiscRun');
       const refreshBtn = $q('.maftyRefresh');
 
       const liveSection = $q('.maftyLiveSection');
@@ -1101,7 +1185,6 @@
       const sourceLabel = $q('.maftySourceLabel');
       const sourceSelect = $q('.maftySource');
       const sourceScanBtn = $q('.maftyScanSource');
-      const sourceDiscScanBtn = $q('.maftyScanDiscSource');
       const actionStatus = $q('.maftyActionStatus');
       const discWrap = $q('.maftyDisc');
       const discStatus = $q('.maftyDiscStatus');
@@ -1210,13 +1293,11 @@
         liveSection.classList.toggle('is-active', running);
         connDot.classList.toggle('is-running', running);
         connDot.classList.toggle('is-live', !running && Boolean(sseAbort));
-        taskStatus.textContent = [subtitleKey, discKey].map(key => {
-          const task = tasks.get(key);
-          const state = task?.State && task.State !== 'Idle'
-            ? task.State
-            : (task?.LastExecutionResult?.Status || (task ? 'idle' : 'missingTask'));
-          return t(key === discKey ? 'discTask' : 'subtitleTask') + '：' + t(state);
-        }).join(' · ');
+        const subTask = tasks.get(subtitleKey);
+        const discTask = tasks.get(discKey);
+        const state = running ? 'Running'
+          : (subTask?.LastExecutionResult?.Status || discTask?.LastExecutionResult?.Status || (subTask ? 'idle' : 'missingTask'));
+        taskStatus.textContent = t('mediaScanLabel') + '：' + t(state);
         const hasRecent = liveState.recent.length > 0;
         toggleFeedBtn.hidden = running || !hasRecent;
         toggleFeedBtn.textContent = userExpandedFeed ? t('hideFeed') : t('showFeed');
@@ -1434,42 +1515,123 @@
           discStatus.textContent = t('discNoPlaylists');
           return;
         }
+        const evidenced = editions.filter(e => e.Evidence !== 'candidate');
+        const candidates = editions.filter(e => e.Evidence === 'candidate');
+        const primary = evidenced.find(e => e.DolbyVision?.Status === 'confirmed')
+          || evidenced[0]
+          || candidates.find(e => e.DolbyVision?.Status === 'confirmed')
+          || candidates[0];
         discStatus.textContent = editions.length + ' ' + t('discPlaylistCount');
-        const groups = [
-          { title: t('discEvidenced'), items: editions.filter(e => e.Evidence !== 'candidate') },
-          { title: t('discCandidates'), items: editions.filter(e => e.Evidence === 'candidate') }
-        ];
-        for (const group of groups) {
-          if (group.items.length === 0) continue;
-          discEditions.append(el('div', group.title, 'maftyDiscGroupTitle'));
-          for (const ed of group.items) {
-            const box = el('div', null, 'maftyDiscEdition');
-            const top = el('div', null, 'maftyDiscEditionTop');
-            top.append(el('strong', ed.Name ? ed.Name + ' (' + ed.Playlist + ')' : ed.Playlist));
-            top.append(el('span', formatDuration(ed.DurationSeconds), 'maftyPill'));
-            const evKey = ed.Evidence === 'authored' ? 'discAuthored' : ed.Evidence === 'navigation' ? 'discNavigation' : 'discCandidate';
-            top.append(el('span', t(evKey), 'maftyPill'));
-            if (ed.DolbyVision?.Status === 'confirmed') {
-              const dvText = ed.DolbyVision.Profile
-                ? 'DV P' + ed.DolbyVision.Profile + (ed.DolbyVision.EnhancementLayer ? ' ' + ed.DolbyVision.EnhancementLayer : '')
-                : 'DV';
-              top.append(el('span', dvText, 'maftyPill is-dv'));
-            } else if (ed.DolbyVision?.Status === 'no-enhancement-layer') {
-              top.append(el('span', t('discNoEnhancement'), 'maftyPill'));
-            } else if (ed.DolbyVision?.Status === 'failed') {
-              top.append(el('span', t('discFailed'), 'maftyPill is-err'));
-            } else if (ed.DolbyVision?.Status === 'unknown') {
-              top.append(el('span', t('discUnconfirmed'), 'maftyPill is-warn'));
+
+        // 顶部蓝光规格总览卡：把最重要的杜比视界结论与主正片参数直接推到最前面
+        const hero = el('div', null, 'maftyDiscHero');
+        const heroTop = el('div', null, 'maftyDiscHeroTop');
+        const heroLeft = el('div');
+        const dv = primary?.DolbyVision;
+        let heroTitleText = t('discPendingTitle');
+        let heroDescText = t('discPendingDesc');
+        let heroIsDv = false;
+        let badgeText = t('posterPending');
+        let badgeCls = 'maftyPill';
+        if (dv?.Status === 'confirmed') {
+          heroIsDv = true;
+          const layer = dv.EnhancementLayer || '';
+          heroTitleText = 'Dolby Vision' + (dv.Profile ? ' · Profile ' + dv.Profile : '') + (layer ? ' (' + layer + ')' : '');
+          heroDescText = layer === 'FEL' ? t('discDvFelDesc') : layer === 'MEL' ? t('discDvMelDesc') : t('discDvGenericDesc');
+          badgeText = dv.Profile ? 'DV P' + dv.Profile + (layer ? ' ' + layer : '') : 'DV';
+          badgeCls = 'maftyPill is-dv';
+        } else if (dv?.Status === 'no-enhancement-layer') {
+          heroTitleText = t('discNoDvTitle');
+          heroDescText = t('discNoDvDesc');
+          badgeText = t('discNoEnhancement');
+          badgeCls = 'maftyPill is-ok';
+        } else if (dv?.Status === 'failed') {
+          heroTitleText = t('discFailed');
+          heroDescText = '';
+          badgeText = t('failed');
+          badgeCls = 'maftyPill is-err';
+        } else if (dv?.Status === 'unknown') {
+          heroTitleText = t('discUnconfirmed');
+          heroDescText = '';
+          badgeText = t('discUnconfirmed');
+          badgeCls = 'maftyPill is-warn';
+        }
+        heroLeft.append(el('div', heroTitleText, 'maftyDiscHeroTitle' + (heroIsDv ? ' is-dv' : '')));
+        if (heroDescText) heroLeft.append(el('div', heroDescText, 'maftyDiscHeroDesc'));
+        heroTop.append(heroLeft, el('span', badgeText, badgeCls));
+        hero.append(heroTop);
+
+        if (primary) {
+          const specs = el('div', null, 'maftyDiscSpecs');
+          const addSpec = (label, value) => {
+            const cell = el('div', null, 'maftyDiscSpecCell');
+            cell.append(el('span', label, 'maftyDiscSpecLabel'), el('span', value, 'maftyDiscSpecValue'));
+            specs.append(cell);
+          };
+          addSpec(t('discMainPlaylist'), primary.Playlist || '—');
+          addSpec(t('discDuration'), formatDuration(primary.DurationSeconds) + (primary.Chapters > 0 ? ' · ' + primary.Chapters + ' ' + t('discChapters') : ''));
+          const audioCount = primary.AudioTracks?.length || 0;
+          const subCount = primary.SubtitleLanguages?.length || 0;
+          addSpec(t('discAudioSummary'), audioCount + ' ' + t('discTracksUnit') + (subCount > 0 ? ' · ' + subCount + ' ' + t('discSubtitles') : ''));
+          hero.append(specs);
+        }
+        discEditions.append(hero);
+
+        const buildEditionCard = ed => {
+          const box = el('div', null, 'maftyDiscEdition');
+          const top = el('div', null, 'maftyDiscEditionTop');
+          const left = el('div', null, 'maftyDiscEditionLeft');
+          left.append(el('span', ed.Name ? ed.Name + ' (' + ed.Playlist + ')' : ed.Playlist, 'maftyDiscEditionName'));
+          const evKey = ed.Evidence === 'authored' ? 'discAuthored' : ed.Evidence === 'navigation' ? 'discNavigation' : 'discCandidate';
+          left.append(el('span', t(evKey), 'maftyPill'));
+          top.append(left);
+          if (ed.DolbyVision?.Status === 'confirmed') {
+            const dvText = ed.DolbyVision.Profile
+              ? 'DV P' + ed.DolbyVision.Profile + (ed.DolbyVision.EnhancementLayer ? ' ' + ed.DolbyVision.EnhancementLayer : '')
+              : 'DV';
+            top.append(el('span', dvText, 'maftyPill is-dv'));
+          } else if (ed.DolbyVision?.Status === 'no-enhancement-layer') {
+            top.append(el('span', t('discNoEnhancement'), 'maftyPill is-ok'));
+          } else if (ed.DolbyVision?.Status === 'failed') {
+            top.append(el('span', t('discFailed'), 'maftyPill is-err'));
+          } else if (ed.DolbyVision?.Status === 'unknown') {
+            top.append(el('span', t('discUnconfirmed'), 'maftyPill is-warn'));
+          }
+          box.append(top);
+
+          const metaBits = [formatDuration(ed.DurationSeconds)];
+          if (ed.Chapters > 0) metaBits.push(ed.Chapters + ' ' + t('discChapters'));
+          if (ed.SubtitleLanguages?.length) metaBits.push(ed.SubtitleLanguages.length + ' ' + t('discSubtitles'));
+          box.append(el('div', metaBits.join(' · '), 'maftyDiscEditionMeta'));
+
+          if (ed.AudioTracks?.length) {
+            const tags = el('div', null, 'maftyAudioTags');
+            for (const a of ed.AudioTracks.slice(0, 8)) {
+              const label = [a.Codec, a.Channels, a.Language?.toUpperCase()].filter(Boolean).join(' · ');
+              if (label) tags.append(el('span', label, 'maftyAudioTag'));
             }
-            box.append(top);
-            const metaParts = [];
-            if (ed.Chapters > 0) metaParts.push(ed.Chapters + ' ' + t('discChapters'));
-            if (ed.AudioTracks?.length) {
-              metaParts.push(ed.AudioTracks.slice(0, 4).map(a => [a.Codec, a.Channels, a.Language?.toUpperCase()].filter(Boolean).join(' ')).join(' / '));
-            }
-            if (ed.SubtitleLanguages?.length) metaParts.push(ed.SubtitleLanguages.length + ' ' + t('discSubtitles'));
-            if (metaParts.length) box.append(el('div', metaParts.join(' · '), 'maftyDiscMeta'));
-            discEditions.append(box);
+            if (ed.AudioTracks.length > 8) tags.append(el('span', '+' + (ed.AudioTracks.length - 8), 'maftyAudioTag'));
+            box.append(tags);
+          }
+          return box;
+        };
+
+        if (evidenced.length > 0) {
+          discEditions.append(el('div', t('discEvidenced') + ' (' + evidenced.length + ')', 'maftyDiscGroupTitle'));
+          for (const ed of evidenced) discEditions.append(buildEditionCard(ed));
+        }
+        if (candidates.length > 0) {
+          if (evidenced.length > 0) {
+            const fold = document.createElement('details');
+            fold.className = 'maftyDiscFold';
+            const sum = el('summary', t('discCandidates') + ' (' + candidates.length + ')');
+            const body = el('div', null, 'maftyDiscFoldBody');
+            for (const ed of candidates) body.append(buildEditionCard(ed));
+            fold.append(sum, body);
+            discEditions.append(fold);
+          } else {
+            discEditions.append(el('div', t('discCandidates') + ' (' + candidates.length + ')', 'maftyDiscGroupTitle'));
+            for (const ed of candidates) discEditions.append(buildEditionCard(ed));
           }
         }
       };
@@ -1523,14 +1685,11 @@
 
       const updateActionButtons = () => {
         const disabled = busy || sourceBusy || !loaded || !activeSource;
-        sourceScanBtn.disabled = disabled || textAvailable === false;
-        sourceDiscScanBtn.disabled = disabled || !activeSource?.DiscItemId;
-        sourceDiscScanBtn.hidden = !activeSource?.DiscItemId;
+        sourceScanBtn.disabled = disabled || (textAvailable === false && !activeSource?.DiscItemId);
       };
       const updateTopButtons = () => {
         saveButton.disabled = busy || !loaded;
-        runBtn.disabled = busy || !loaded || isTaskRunning(subtitleKey) || (liveState.active && liveState.taskKind === 'subtitle') || textAvailable === false;
-        discRunBtn.disabled = busy || !loaded || isTaskRunning(discKey) || (liveState.active && liveState.taskKind === 'disc');
+        runBtn.disabled = busy || !loaded || isAnyRunning() || textAvailable === false;
         updateActionButtons();
       };
 
@@ -1861,14 +2020,19 @@
         }
       };
 
-      const runSourceAction = async (path, renderFn) => {
+      const runSourceRescan = async () => {
         if (!activeSource || sourceBusy || busy) return;
+        const target = activeSource;
         sourceBusy = true;
         actionStatus.textContent = t('actionRunning');
         updateActionButtons();
         try {
-          const data = await ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(path), dataType: 'json' });
-          renderFn(data);
+          const tracks = await ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(resultUrl + '/' + target.Id + '/Scan'), dataType: 'json' });
+          if (sameId(activeSource?.Id, target.Id)) renderTracks(tracks);
+          if (target.DiscItemId) {
+            const discData = await ApiClient.getJSON(ApiClient.getUrl(resultUrl + '/' + target.DiscItemId + '/' + target.Id + '/Disc'));
+            if (sameId(activeSource?.Id, target.Id)) renderDisc(discData);
+          }
           actionStatus.textContent = t('actionDone');
         } catch (err) {
           actionStatus.textContent = t('actionFailed') + details(err);
@@ -1896,7 +2060,6 @@
         if (found) openDrawer(found, sid);
       };
       runBtn.onclick = () => void startScheduledTask(subtitleKey);
-      discRunBtn.onclick = () => void startScheduledTask(discKey);
       refreshBtn.onclick = () => void refreshAll();
 
       for (const btn of filterButtons) btn.onclick = () => { activeFilter = btn.dataset.filter; galleryPage = 0; updateStats(); renderCatalog(); };
@@ -1909,9 +2072,7 @@
         const chosen = activePoster?.Sources.find(s => s.Id === sourceSelect.value);
         if (chosen) loadDetails(chosen);
       };
-      sourceScanBtn.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan', renderTracks);
-      sourceDiscScanBtn.onclick = () => activeSource?.DiscItemId
-        && void runSourceAction(resultUrl + '/' + activeSource.DiscItemId + '/' + activeSource.Id + '/Disc/Scan', renderDisc);
+      sourceScanBtn.onclick = () => void runSourceRescan();
 
       drawerPrev.onclick = () => stepDrawer(-1);
       drawerNext.onclick = () => stepDrawer(1);

@@ -184,16 +184,34 @@ internal static class TitleRules
                     labels[index] = joined;
             }
 
-            if (labels.Count == 0) continue;
-            // 仅在确实产生有效区分时附加副标签；全相同则交回客户端按版本号兜底。
-            var distinctLabels = new HashSet<string>(labels.Values, StringComparer.OrdinalIgnoreCase);
-            if (distinctLabels.Count == 1 && labels.Count == items.Length) continue;
-
-            foreach (var item in items)
+            if (labels.Count > 0)
             {
-                if (labels.TryGetValue(item.Index, out var detail))
-                    result[item.Index] = $"{group.Key} · {detail}";
+                // 仅在确实产生有效区分时附加副标签；全相同则交由下方统一版本编号兜底。
+                var distinctLabels = new HashSet<string>(labels.Values, StringComparer.OrdinalIgnoreCase);
+                if (!(distinctLabels.Count == 1 && labels.Count == items.Length))
+                {
+                    foreach (var item in items)
+                    {
+                        if (labels.TryGetValue(item.Index, out var detail))
+                            result[item.Index] = $"{group.Key} · {detail}";
+                    }
+                }
             }
+        }
+
+        // 终极兜底：经过原标题词块剥离后仍撞名（如无原标题的蓝光原盘多条简体中文），
+        // 直接在服务端按轨序补齐「· 版本 1 / · 版本 2」，确保插件抽屉与客户端看到的最终标题 1:1 一致且绝不重名。
+        var ordered = tracks.OrderBy(t => t.Index).ToArray();
+        var finalGroups = ordered
+            .Select(t => (t.Index, Title: result[t.Index]))
+            .Where(x => !string.IsNullOrEmpty(x.Title))
+            .GroupBy(x => x.Title!, StringComparer.Ordinal);
+        foreach (var dup in finalGroups)
+        {
+            var members = dup.ToArray();
+            if (members.Length < 2) continue;
+            for (int i = 0; i < members.Length; i++)
+                result[members[i].Index] = $"{dup.Key} · 版本 {i + 1}";
         }
 
         return result;
