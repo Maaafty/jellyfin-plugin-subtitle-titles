@@ -38,12 +38,22 @@
         <button is="emby-button" type="button" class="emby-button raised maftyRefresh"><span class="material-icons refresh" aria-hidden="true"></span><span data-copy="refresh">Refresh results</span></button>
       </div>
       <p class="maftyTaskStatus" role="status"></p>
+      <div class="maftyOverview" hidden>
+        <div class="maftyOverviewText" role="status"></div>
+        <div class="maftyProgressTrack"><div class="maftyProgressFill maftyOverviewFill"></div></div>
+      </div>
       <p class="maftyResultsStatus" role="status"></p>
       <div class="maftyBrowser">
         <div class="maftyGallery">
           <div class="inputContainer">
             <label class="inputLabel" for="maftySearch" data-copy="search">Find a movie or series</label>
             <input id="maftySearch" class="emby-input maftySearch" is="emby-input" type="search" autocomplete="off">
+          </div>
+          <div class="maftyFilters" role="group">
+            <button is="emby-button" type="button" class="emby-button raised maftyFilter" data-filter="all" aria-pressed="true"><span data-copy="filterAll">All</span></button>
+            <button is="emby-button" type="button" class="emby-button raised maftyFilter" data-filter="pending" aria-pressed="false"><span data-copy="filterPending">Not scanned</span></button>
+            <button is="emby-button" type="button" class="emby-button raised maftyFilter" data-filter="done" aria-pressed="false"><span data-copy="filterDone">Scanned</span></button>
+            <button is="emby-button" type="button" class="emby-button raised maftyFilter" data-filter="disc" aria-pressed="false"><span data-copy="filterDisc">Blu-ray</span></button>
           </div>
           <p class="maftyGalleryStatus" role="status"></p>
           <div class="maftyPosters"></div>
@@ -94,6 +104,16 @@
     .maftySubtitleTitlesPage .maftyPosterArt .material-icons { font-size: 2em; }
     .maftySubtitleTitlesPage .maftyPosterCaption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .maftySubtitleTitlesPage .maftyPosterMeta { opacity: .7; font-size: .9em; }
+    .maftySubtitleTitlesPage .maftyOverview { margin-block: .4em .8em; }
+    .maftySubtitleTitlesPage .maftyOverviewText { font-size: .92em; margin-block-end: .3em; opacity: .88; }
+    .maftySubtitleTitlesPage .maftyProgressTrack { height: 4px; border-radius: 999px; background: rgba(128, 128, 128, .28); overflow: hidden; }
+    .maftySubtitleTitlesPage .maftyProgressFill { height: 100%; width: 0; border-radius: 999px; background: var(--theme-accent-color, #00a4dc); transition: width .25s ease; }
+    .maftySubtitleTitlesPage .maftyPosterProgress { margin-block-start: .28em; }
+    .maftySubtitleTitlesPage .maftyPosterProgressText { font-size: .78em; opacity: .78; margin-block-end: .18em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .maftySubtitleTitlesPage .maftyPosterProgress .maftyProgressTrack { height: 3px; }
+    .maftySubtitleTitlesPage .maftyFilters { display: flex; flex-wrap: wrap; gap: .4em; margin-block: .2em .7em; }
+    .maftySubtitleTitlesPage .maftyFilter { margin: 0; padding: .35em .8em; font-size: .88em; opacity: .78; }
+    .maftySubtitleTitlesPage .maftyFilter[aria-pressed="true"] { opacity: 1; outline: 1px solid currentColor; }
     .maftySubtitleTitlesPage .maftyPagination { margin-block-start: 1em; }
     .maftySubtitleTitlesPage [hidden] { display: none; }
     .maftySubtitleTitlesPage .maftyDetail { position: sticky; top: 5rem; max-height: 72vh; overflow: auto; overflow-wrap: anywhere; padding: 1.25em; scroll-margin-block-start: 5em; }
@@ -175,6 +195,9 @@
       back: ['Previous', '上一页'], next: ['Next', '下一页'],
       page: ['Page', '第'], titles: ['titles', '部影片与剧集'],
       movie: ['Movie', '电影'], series: ['Series', '剧集'],
+      filterAll: ['All', '全部'], filterPending: ['Not scanned', '未扫描'], filterDone: ['Scanned', '已扫描'], filterDisc: ['Blu-ray', '蓝光原盘'],
+      overviewSubtitles: ['Subtitles scanned:', '字幕已扫描：'], overviewDiscs: ['Blu-ray probed:', '蓝光已探测：'],
+      posterScanned: ['Scanned', '已扫描'], posterUnscanned: ['Not scanned', '未扫描'], posterPartial: ['Scanned', '已扫'],
       source: ['Source version', '片源版本'], episode: ['Episode / source', '集数 / 片源'],
       pick: ['Select a poster to view its inspection results.', '选择海报后，在这里查看识别结果。'],
       returnGallery: ['Back to posters', '返回海报'],
@@ -206,7 +229,7 @@
       fileUnavailable: ['The subtitle or source file is unavailable.', '无法访问字幕文件或片源。'],
       noTitle: ['Untitled', '无标题'],
       track: ['Stream #', '轨道 #'],
-      empty: ['No scanned subtitles or Blu-ray (ISO or BDMV) sources in the selected libraries.', '所选媒体库暂无字幕扫描记录或蓝光（ISO 或 BDMV）片源。'],
+      empty: ['Select at least one media library and click Save to browse your movies and series.', '请先在「扫描设置」中勾选至少一个媒体库并保存，即可浏览全部电影与剧集。'],
       missingTask: ['Scan task not registered.', '扫描任务未注册。'],
       readStatus: ['Could not read scan status', '无法读取扫描状态'],
       platform: ['The bundled tools require Linux x86-64 or ARM64.', '内置工具仅支持 Linux x86-64 或 ARM64。'],
@@ -244,7 +267,11 @@
       localize();
       const status = find('.maftyStatus');
       const taskStatus = find('.maftyTaskStatus');
+      const overview = find('.maftyOverview');
+      const overviewText = find('.maftyOverviewText');
+      const overviewFill = find('.maftyOverviewFill');
       const resultsStatus = find('.maftyResultsStatus');
+      const filterButtons = [...page.querySelectorAll('.maftyFilter')];
       const libraries = find('.maftyLibraries');
       const bitmap = find('.maftyBitmap');
       const reuse = find('.maftyReuse');
@@ -286,10 +313,47 @@
       const perPage = 24;
       const stacked = matchMedia('(max-width: 58em)');
       let catalog = [];
+      let catalogSummary = { TotalSources: 0, ScannedSources: 0, TotalDiscs: 0, ScannedDiscs: 0 };
+      let activeFilter = 'all';
       let galleryPage = 0;
       let activePoster;
       let activeSource;
       let trackRequest = 0;
+      let pollTimer = null;
+      const updateOverview = () => {
+        const total = catalogSummary.TotalSources || 0;
+        const scanned = catalogSummary.ScannedSources || 0;
+        overview.hidden = total === 0;
+        if (total === 0) return;
+        const pct = Math.round(100 * scanned / total);
+        const parts = [t('overviewSubtitles') + ' ' + scanned + ' / ' + total + ' (' + pct + '%)'];
+        if (catalogSummary.TotalDiscs > 0)
+          parts.push(t('overviewDiscs') + ' ' + catalogSummary.ScannedDiscs + ' / ' + catalogSummary.TotalDiscs);
+        overviewText.textContent = parts.join(' · ');
+        overviewFill.style.width = pct + '%';
+      };
+      const matchesFilter = poster => {
+        const scanned = poster.ScannedSources ?? 0;
+        const total = poster.TotalSources ?? poster.Sources.length;
+        const discTotal = poster.DiscTotal ?? 0;
+        if (activeFilter === 'pending') return scanned < total;
+        if (activeFilter === 'done') return total > 0 && scanned >= total;
+        if (activeFilter === 'disc') return discTotal > 0;
+        return true;
+      };
+      const posterProgress = poster => {
+        const total = Math.max(1, poster.TotalSources ?? poster.Sources.length);
+        const scanned = poster.ScannedSources ?? 0;
+        const discTag = (poster.DiscTotal ?? 0) > 0 ? ' · BD' : '';
+        if (total === 1) {
+          const pct = scanned > 0 ? 100 : (poster.DiscScanned ?? 0) > 0 ? 100 : 0;
+          const label = (scanned > 0 ? t('posterScanned') : t('posterUnscanned')) + discTag;
+          return { pct, label };
+        }
+        const pct = Math.round(100 * scanned / total);
+        const label = (scanned === 0 ? t('posterUnscanned') + ' · 0 / ' + total : t('posterPartial') + ' ' + scanned + ' / ' + total) + discTag;
+        return { pct, label };
+      };
       const formatName = source => {
         const number = source.Season != null && source.Episode != null
           ? 'S' + String(source.Season).padStart(2, '0') + 'E' + String(source.Episode).padStart(2, '0') : '';
@@ -300,7 +364,9 @@
       };
       const renderCatalog = () => {
         const term = search.value.trim().toLocaleLowerCase();
-        const items = term ? catalog.filter(poster => (poster.Name + ' ' + (poster.Year ?? '')).toLocaleLowerCase().includes(term)) : catalog;
+        const items = catalog.filter(poster =>
+          matchesFilter(poster)
+          && (!term || (poster.Name + ' ' + (poster.Year ?? '')).toLocaleLowerCase().includes(term)));
         const pages = Math.max(1, Math.ceil(items.length / perPage));
         galleryPage = Math.min(galleryPage, pages - 1);
         const cards = document.createDocumentFragment();
@@ -325,9 +391,17 @@
             art.append(image);
           }
           const footer = element('div', undefined, 'cardFooter');
+          const progress = posterProgress(poster);
+          const barWrap = element('div', undefined, 'maftyPosterProgress');
+          const track = element('div', undefined, 'maftyProgressTrack');
+          const fill = element('div', undefined, 'maftyProgressFill');
+          fill.style.width = progress.pct + '%';
+          track.append(fill);
+          barWrap.append(element('div', progress.label, 'maftyPosterProgressText'), track);
           footer.append(element('div', name, 'maftyPosterCaption'),
             element('div', [poster.Year, t(poster.IsSeries ? 'series' : 'movie')].filter(Boolean).join(' · '),
-              'maftyPosterCaption maftyPosterMeta'));
+              'maftyPosterCaption maftyPosterMeta'),
+            barWrap);
           box.append(art, footer);
           card.append(box);
           card.onclick = () => {
@@ -341,7 +415,7 @@
         }
         posters.replaceChildren(cards);
         syncSelection();
-        galleryStatus.textContent = items.length ? items.length + ' ' + t('titles') : t(term ? 'noMatches' : 'empty');
+        galleryStatus.textContent = items.length ? items.length + ' ' + t('titles') : t(term || activeFilter !== 'all' ? 'noMatches' : 'empty');
         pagination.hidden = pages === 1;
         back.disabled = galleryPage === 0;
         next.disabled = galleryPage + 1 === pages;
@@ -513,6 +587,14 @@
         target.scrollIntoView({ block: 'center' });
       };
       search.oninput = () => { galleryPage = 0; renderCatalog(); };
+      for (const btn of filterButtons) {
+        btn.onclick = () => {
+          activeFilter = btn.dataset.filter;
+          for (const other of filterButtons) other.setAttribute('aria-pressed', String(other === btn));
+          galleryPage = 0;
+          renderCatalog();
+        };
+      }
       const changePage = offset => {
         galleryPage += offset;
         renderCatalog();
@@ -549,7 +631,21 @@
         discRun.disabled = busy || !loaded || isActive(discKey);
         updateActionButtons();
       };
-      const runSourceAction = async (path, render) => {
+      const syncAutoRefresh = () => {
+        const active = isActive(subtitleKey) || isActive(discKey);
+        if (active && !pollTimer) {
+          pollTimer = setInterval(() => {
+            if (!document.hidden && !busy && !refreshing) void refresh(true);
+          }, 5000);
+        } else if (!active && pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      };
+      $(page).one('pagehide', () => {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      });
+      const runSourceAction = async (path, render, kind) => {
         if (!activeSource || sourceBusy || busy) return;
         sourceBusy = true;
         actionStatus.textContent = t('actionRunning');
@@ -557,6 +653,19 @@
         try {
           const response = await ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(path), dataType: 'json' });
           render(response);
+          if (kind === 'subtitle' && !activeSource.HasSubtitleResult) {
+            activeSource.HasSubtitleResult = true;
+            if (activePoster) activePoster.ScannedSources = (activePoster.ScannedSources ?? 0) + 1;
+            catalogSummary.ScannedSources = (catalogSummary.ScannedSources ?? 0) + 1;
+            updateOverview();
+            renderCatalog();
+          } else if (kind === 'disc' && !activeSource.HasDiscResult) {
+            activeSource.HasDiscResult = true;
+            if (activePoster) activePoster.DiscScanned = (activePoster.DiscScanned ?? 0) + 1;
+            catalogSummary.ScannedDiscs = (catalogSummary.ScannedDiscs ?? 0) + 1;
+            updateOverview();
+            renderCatalog();
+          }
           actionStatus.textContent = t('actionDone');
         } catch (error) {
           console.error(error);
@@ -567,7 +676,7 @@
         }
       };
       let refreshing = false;
-      const refresh = async () => {
+      const refresh = async (background = false) => {
         if (refreshing) return;
         refreshing = true;
         refreshButton.disabled = true;
@@ -580,6 +689,7 @@
           if (scheduled.status === 'fulfilled') {
             tasks = scheduled.value;
             showTasks();
+            syncAutoRefresh();
           } else {
             console.error(scheduled.reason);
             messages.push(t('readStatus') + details(scheduled.reason) + '.');
@@ -589,8 +699,16 @@
             textAvailable = result.TextAvailable;
             bitmap.disabled = !result.BitmapAvailable;
             catalog = result.Posters;
+            catalogSummary = {
+              TotalSources: result.TotalSources ?? 0,
+              ScannedSources: result.ScannedSources ?? 0,
+              TotalDiscs: result.TotalDiscs ?? 0,
+              ScannedDiscs: result.ScannedDiscs ?? 0,
+            };
+            updateOverview();
             renderCatalog();
-            choosePoster(catalog.find(poster => poster.Id === activePoster?.Id), activeSource?.Id);
+            if (!background || !activePoster)
+              choosePoster(catalog.find(poster => poster.Id === activePoster?.Id), activeSource?.Id);
             if (!textAvailable) messages.push(t('platform'));
             else if (!result.BitmapAvailable) messages.push(t('noBitmap'));
           } else {
@@ -616,6 +734,7 @@
             ReuseSeasonSubtitles: reuse.checked, AutoScanOnLibraryChange: autoScan.checked, AutoScanDelaySeconds: 60 });
           if (!key) {
             status.textContent = t('saved');
+            void refresh();
             return;
           }
           failure = 'savedReadFailed';
@@ -634,6 +753,7 @@
           await ApiClient.startScheduledTask(task.Id);
           tasks.set(key, { ...task, State: 'Running' });
           showTasks();
+          syncAutoRefresh();
           status.textContent = t(taskLabel(key)) + ': ' + t('started');
         } catch (error) {
           console.error(error);
@@ -647,8 +767,8 @@
       find('form').onsubmit = event => { event.preventDefault(); void save(); };
       run.onclick = () => void save(subtitleKey);
       discRun.onclick = () => void save(discKey);
-      sourceScanButton.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan', renderTracks);
-      sourceDiscScanButton.onclick = () => activeSource?.DiscItemId && void runSourceAction(resultUrl + '/' + activeSource.DiscItemId + '/' + activeSource.Id + '/Disc/Scan', renderDisc);
+      sourceScanButton.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan', renderTracks, 'subtitle');
+      sourceDiscScanButton.onclick = () => activeSource?.DiscItemId && void runSourceAction(resultUrl + '/' + activeSource.DiscItemId + '/' + activeSource.Id + '/Disc/Scan', renderDisc, 'disc');
       refreshButton.onclick = () => { if (!busy) void refresh(); };
       locale.onchange = () => {
         localStorage.setItem(localeKey, locale.value);

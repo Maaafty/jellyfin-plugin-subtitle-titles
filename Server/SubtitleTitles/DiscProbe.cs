@@ -19,8 +19,7 @@ internal static class DiscProbe
         using var streams = JsonDocument.Parse(await Tool.Run(ffprobe,
             ["-v", "error", ..bounds, "-show_streams", "-of", "json", input], ct, TimeSpan.FromSeconds(20)).ConfigureAwait(false));
         var video = streams.RootElement.GetProperty("streams");
-        if (!video.EnumerateArray().Any(stream => IsHevc(stream, BasePid))) return new("unknown");
-        if (!video.EnumerateArray().Any(stream => IsHevc(stream, EnhancementPid))) return new("no-enhancement-layer", VerifiedPlaylist: playlist);
+        if (ClassifyStreams(video, playlist) is { } immediate) return immediate;
 
         // 存在第二个 HEVC 流并不代表一定是杜比视界；锁定到同一播放列表探测 0x1015 数据包里的 RPU。
         using var packets = JsonDocument.Parse(await Tool.Run(ffprobe, ["-v", "error", ..bounds,
@@ -43,9 +42,37 @@ internal static class DiscProbe
         return new("unknown");
     }
 
-    private static bool IsHevc(JsonElement stream, string pid) =>
-        stream.TryGetProperty("id", out var id) && string.Equals(id.GetString(), pid, StringComparison.OrdinalIgnoreCase)
-        && stream.TryGetProperty("codec_name", out var codec) && codec.GetString() == "hevc";
+    internal static Result? ClassifyStreams(JsonElement streams, int playlist)
+    {
+        bool hasHevcBase = false;
+        bool hasNonHevcBase = false;
+        bool hasHevcEnhancement = false;
+        foreach (var stream in streams.EnumerateArray())
+        {
+            if (!stream.TryGetProperty("id", out var idProp) || !stream.TryGetProperty("codec_name", out var codecProp))
+                continue;
+            var id = idProp.GetString();
+            var codec = codecProp.GetString();
+            if (string.Equals(id, BasePid, StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase))
+                    hasHevcBase = true;
+                else if (codec is "h264" or "vc1" or "mpeg2video")
+                    hasNonHevcBase = true;
+            }
+            else if (string.Equals(id, EnhancementPid, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase))
+            {
+                hasHevcEnhancement = true;
+            }
+        }
+        // 1080p 标准蓝光（H.264 / VC-1 / MPEG-2）不含 UHD 杜比视界增强层，直接返回明确结论而非 unknown。
+        if (!hasHevcBase)
+            return hasNonHevcBase ? new("no-enhancement-layer", VerifiedPlaylist: playlist) : new("unknown");
+        if (!hasHevcEnhancement)
+            return new("no-enhancement-layer", VerifiedPlaylist: playlist);
+        return null;
+    }
 
     internal static bool HasRpu(string dump)
     {

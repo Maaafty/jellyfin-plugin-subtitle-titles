@@ -25,9 +25,11 @@ public sealed class PreviewController(
     ILoggerFactory loggerFactory) : ControllerBase
 {
     public sealed record Source(Guid Id, string Name, string? File, int? Season, int? Episode,
-        bool HasSubtitleResult, Guid? DiscItemId = null);
-    public sealed record Poster(Guid Id, string Name, int? Year, Guid? ImageId, bool IsSeries, Source[] Sources);
-    public sealed record Catalog(bool TextAvailable, bool BitmapAvailable, Poster[] Posters);
+        bool HasSubtitleResult, Guid? DiscItemId = null, bool HasDiscResult = false);
+    public sealed record Poster(Guid Id, string Name, int? Year, Guid? ImageId, bool IsSeries, Source[] Sources,
+        int ScannedSources, int TotalSources, int DiscScanned, int DiscTotal);
+    public sealed record Catalog(bool TextAvailable, bool BitmapAvailable, Poster[] Posters,
+        int TotalSources, int ScannedSources, int TotalDiscs, int ScannedDiscs);
     public sealed record Subtitle(int Index, string Codec, string? Current, string? DetectedTitle,
         string Status, bool Reused, string? Effects, string? Reason);
 
@@ -37,20 +39,19 @@ public sealed class PreviewController(
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var selected = plugin.Configuration.LibraryIds.ToHashSet();
         Dictionary<Guid, (BaseItem Item, bool IsSeries, Dictionary<Guid, Source> Sources)> groups = [];
-        if (selected.Count != 0 && Directory.Exists(StateFolder))
-        {
-            foreach (var file in new DirectoryInfo(StateFolder).EnumerateFiles("*.json").OrderByDescending(file => file.LastWriteTimeUtc))
-            {
-                ct.ThrowIfCancellationRequested();
-                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out var id)
-                    || library.GetItemById(id) is not { } item || !item.GetAncestorIds().Any(selected.Contains)) continue;
-                AddSource(item, id, item.Path, hasSubtitleResult: true);
-            }
-        }
+        var scannedSubtitles = ReadScannedIds(StateFolder);
+        var scannedDiscs = ReadScannedIds(DiscStateFolder);
+
         if (selected.Count != 0)
         {
-            var query = new InternalItemsQuery { AncestorIds = selected.ToArray(), Recursive = true, IsVirtualItem = false,
-                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Limit = 200 };
+            var query = new InternalItemsQuery
+            {
+                AncestorIds = selected.ToArray(),
+                Recursive = true,
+                IsVirtualItem = false,
+                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
+                Limit = 200,
+            };
             var seen = new HashSet<Guid>();
             int start = 0;
             while (true)
@@ -64,22 +65,58 @@ public sealed class PreviewController(
                     ct.ThrowIfCancellationRequested();
                     foreach (var source in item.GetMediaSources(false))
                     {
-                        if (!DiscVolume.IsDisc(source.Path) || !Guid.TryParse(source.Id, out var id) || !seen.Add(id)) continue;
+                        if (!Guid.TryParse(source.Id, out var id) || !seen.Add(id)) continue;
                         var version = id != item.Id && library.GetItemById(id) is Video video
                             && video.GetAncestorIds().Any(selected.Contains) ? video : item;
-                        AddSource(version, id, source.Path, hasSubtitleResult: false, discItemId: item.Id);
+                        bool isDisc = DiscVolume.IsDisc(source.Path);
+                        AddSource(
+                            version,
+                            id,
+                            source.Path,
+                            hasSubtitleResult: scannedSubtitles.Contains(id),
+                            discItemId: isDisc ? item.Id : null,
+                            hasDiscResult: isDisc && scannedDiscs.Contains(id));
                     }
                 }
                 start += items.Count;
             }
         }
-        var posters = groups.Values.Select(group => new Poster(group.Item.Id, group.Item.Name, group.Item.ProductionYear,
-            group.Item.HasImage(ImageType.Primary) ? group.Item.Id : null, group.IsSeries,
-            group.Sources.Values.OrderBy(source => source.Season ?? int.MaxValue)
-                .ThenBy(source => source.Episode ?? int.MaxValue).ThenBy(source => source.File, StringComparer.Ordinal).ToArray())).ToArray();
-        return new(plugin.Tools.Available, plugin.Tools.BitmapAvailable, posters);
 
-        void AddSource(BaseItem item, Guid id, string? path, bool hasSubtitleResult, Guid? discItemId = null)
+        int totalSources = 0, totalScanned = 0, totalDiscs = 0, discScannedAll = 0;
+        var posters = groups.Values
+            .OrderBy(group => group.Item.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(group => group.Item.ProductionYear ?? 0)
+            .Select(group =>
+            {
+                var orderedSources = group.Sources.Values
+                    .OrderBy(source => source.Season ?? int.MaxValue)
+                    .ThenBy(source => source.Episode ?? int.MaxValue)
+                    .ThenBy(source => source.File, StringComparer.Ordinal)
+                    .ToArray();
+                int scanned = orderedSources.Count(s => s.HasSubtitleResult);
+                int discTotal = orderedSources.Count(s => s.DiscItemId is not null);
+                int discScanned = orderedSources.Count(s => s.HasDiscResult);
+                totalSources += orderedSources.Length;
+                totalScanned += scanned;
+                totalDiscs += discTotal;
+                discScannedAll += discScanned;
+                return new Poster(
+                    group.Item.Id,
+                    group.Item.Name,
+                    group.Item.ProductionYear,
+                    group.Item.HasImage(ImageType.Primary) ? group.Item.Id : null,
+                    group.IsSeries,
+                    orderedSources,
+                    scanned,
+                    orderedSources.Length,
+                    discScanned,
+                    discTotal);
+            })
+            .ToArray();
+        return new(plugin.Tools.Available, plugin.Tools.BitmapAvailable, posters,
+            totalSources, totalScanned, totalDiscs, discScannedAll);
+
+        void AddSource(BaseItem item, Guid id, string? path, bool hasSubtitleResult, Guid? discItemId = null, bool hasDiscResult = false)
         {
             var episode = item as Episode;
             var poster = episode?.Series ?? (item is Video { PrimaryVersionId: { } primaryId }
@@ -87,9 +124,26 @@ public sealed class PreviewController(
             if (!groups.TryGetValue(poster.Id, out var group))
                 groups.Add(poster.Id, group = (poster, episode is not null, []));
             group.Sources[id] = group.Sources.TryGetValue(id, out var existing)
-                ? existing with { DiscItemId = discItemId }
+                ? existing with
+                {
+                    HasSubtitleResult = existing.HasSubtitleResult || hasSubtitleResult,
+                    DiscItemId = existing.DiscItemId ?? discItemId,
+                    HasDiscResult = existing.HasDiscResult || hasDiscResult,
+                }
                 : new(id, item.Name, Path.GetFileName(path), episode?.ParentIndexNumber,
-                    episode is null ? null : EpisodeNumber.Resolve(episode, path), hasSubtitleResult, discItemId);
+                    episode is null ? null : EpisodeNumber.Resolve(episode, path), hasSubtitleResult, discItemId, hasDiscResult);
+        }
+
+        static HashSet<Guid> ReadScannedIds(string folder)
+        {
+            var ids = new HashSet<Guid>();
+            if (!Directory.Exists(folder)) return ids;
+            foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*.json"))
+            {
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out var id))
+                    ids.Add(id);
+            }
+            return ids;
         }
     }
 
@@ -217,4 +271,5 @@ public sealed class PreviewController(
     };
 
     private string StateFolder => Path.Combine(paths.DataPath, ScanTask.StateDirectory);
+    private string DiscStateFolder => Path.Combine(paths.DataPath, DiscEditionStore.StateDirectory);
 }

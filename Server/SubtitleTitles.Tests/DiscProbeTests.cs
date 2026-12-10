@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Xunit;
 
 namespace Jellyfin.Plugin.MaftySubtitleTitles.Tests;
@@ -35,6 +36,27 @@ public sealed class DiscProbeTests
         Assert.Null(DiscProbe.ParseRpuHeaderEnhancementLayer([]));
         Assert.Null(DiscProbe.ParseRpuHeaderEnhancementLayer([0x00, 0x00]));
         Assert.Null(DiscProbe.ParseEnhancementLayerFromAnnexB([0x00, 0x00, 0x01, 0x7c, 0x01, 0x19, 0xFF]));
+    }
+
+    [Fact]
+    public void ClassifyStreamsMarksStandard1080pBluRayAsNoEnhancementLayer()
+    {
+        using var h264Doc = JsonDocument.Parse("""[{"id":"0x1011","codec_name":"h264"}]""");
+        var h264 = DiscProbe.ClassifyStreams(h264Doc.RootElement, 1);
+        Assert.NotNull(h264);
+        Assert.Equal("no-enhancement-layer", h264!.Status);
+        Assert.Equal(1, h264.VerifiedPlaylist);
+
+        using var hevcOnlyDoc = JsonDocument.Parse("""[{"id":"0x1011","codec_name":"hevc"}]""");
+        var hevcOnly = DiscProbe.ClassifyStreams(hevcOnlyDoc.RootElement, 7);
+        Assert.NotNull(hevcOnly);
+        Assert.Equal("no-enhancement-layer", hevcOnly!.Status);
+
+        using var dvCandidateDoc = JsonDocument.Parse("""[{"id":"0x1011","codec_name":"hevc"},{"id":"0x1015","codec_name":"hevc"}]""");
+        Assert.Null(DiscProbe.ClassifyStreams(dvCandidateDoc.RootElement, 800));
+
+        using var emptyDoc = JsonDocument.Parse("""[]""");
+        Assert.Equal("unknown", DiscProbe.ClassifyStreams(emptyDoc.RootElement, 1)!.Status);
     }
 
     private static byte[] BuildRpuHeader(bool elSpatialResampling, bool disableResidual)

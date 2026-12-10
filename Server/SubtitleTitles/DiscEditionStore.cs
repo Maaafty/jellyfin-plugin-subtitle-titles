@@ -13,8 +13,9 @@ public sealed record DiscEditionCatalog(DiscEdition[] Editions);
 
 internal sealed class DiscEditionStore(string dataPath)
 {
-    private const int CurrentProbeVersion = 2;
-    private readonly string _folder = Path.Combine(dataPath, "mafty-disc-editions-v1");
+    internal const string StateDirectory = "mafty-disc-editions-v1";
+    private const int CurrentProbeVersion = 3;
+    private readonly string _folder = Path.Combine(dataPath, StateDirectory);
 
     private sealed record Probe(string Fingerprint, DiscProbe.Result Result, int Version = 1);
     private sealed record StoreDocument(string? NavigationFingerprint, DiscNavigator.Edition[]? Editions, Dictionary<string, Probe> Probes);
@@ -74,7 +75,7 @@ internal sealed class DiscEditionStore(string dataPath)
             if (!TryPlaylist(edition.Playlist, out int playlist) || Fingerprint(path, edition) is not { } stamp) continue;
             if (records.TryGetValue(edition.Playlist, out var cached) && cached.Fingerprint == stamp
                 && cached.Result.Status != "failed"
-                && !NeedsEnhancementLayerRefresh(cached))
+                && !NeedsProbeRefresh(cached))
             {
                 report(edition.Playlist, cached.Result.Status, cached.Result.Profile, cached.Result.EnhancementLayer);
                 continue;
@@ -99,11 +100,12 @@ internal sealed class DiscEditionStore(string dataPath)
         await Save(id, new StoreDocument(navStamp, editions, records), ct).ConfigureAwait(false);
     }
 
-    private static bool NeedsEnhancementLayerRefresh(Probe cached) =>
+    private static bool NeedsProbeRefresh(Probe cached) =>
         cached.Version < CurrentProbeVersion
-        && cached.Result.Status == "confirmed"
-        && cached.Result.Profile == 7
-        && cached.Result.EnhancementLayer is null;
+        && (cached.Result.Status == "unknown"
+            || (cached.Result.Status == "confirmed"
+                && cached.Result.Profile == 7
+                && cached.Result.EnhancementLayer is null));
 
     private static DiscEdition ToPublicEdition(DiscNavigator.Edition edition, DiscProbe.Result? result)
     {
