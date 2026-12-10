@@ -72,24 +72,6 @@ public sealed class SubtitleRulesTests
     }
 
     [Fact]
-    public void ShouldSkipBitmapLanguageSkipsExplicitNonCjkEnglishTracksOnly()
-    {
-        Assert.False(Recognition.ShouldSkipBitmapLanguage(null));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage(""));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("und"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("zh"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("zh-Hans"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("chi"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("eng"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("jpn"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("ara"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("rus"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("fre"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("kor"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("ger"));
-    }
-
-    [Fact]
     public void TitleRulesDisambiguateStripsSharedTokensAtAnyPositionAndKeepsUniqueTracksClean()
     {
         // 不撞名：完全保持纯语言名，不附加原标题
@@ -247,23 +229,20 @@ public sealed class SubtitleRulesTests
     }
 
     [Fact]
-    public void KnownNonCjkBitmapLanguagesSkipOnlyMainstreamForeignCodes()
+    public void DiscFallbackLanguageNormalizesOnlyKnownNonCjkCodes()
     {
-        // 主流非中英日外语正常识别并映射为两位标准语言码
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("fra"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("tha"));
-        Assert.True(Recognition.ShouldSkipBitmapLanguage("ell"));
+        // 蓝光原盘 .mpls 非中英日外语码正常规范化为两位标准码，用于 OCR 未覆盖字库时的兜底展示
+        Assert.Equal("fr", Recognition.NormalizeKnownNonCjkLanguage("fra"));
         Assert.Equal("th", Recognition.NormalizeKnownNonCjkLanguage("tha"));
         Assert.Equal("el", Recognition.NormalizeKnownNonCjkLanguage("ell"));
         Assert.Equal("泰语", TitleRules.FormatTitle(Language.Unknown, "th"));
         Assert.Equal("希腊语", TitleRules.FormatTitle(Language.Unknown, "el"));
 
-        // 中/英/日/未标注以及国内压制组常误标给粤语中字的 ace 绝不跳过
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("zho"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("eng"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("jpn"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("und"));
-        Assert.False(Recognition.ShouldSkipBitmapLanguage("ace"));
+        // 中/英/日/未标注以及错标码 ace 均不走外语兜底
+        Assert.Null(Recognition.NormalizeKnownNonCjkLanguage("zho"));
+        Assert.Null(Recognition.NormalizeKnownNonCjkLanguage("eng"));
+        Assert.Null(Recognition.NormalizeKnownNonCjkLanguage("jpn"));
+        Assert.Null(Recognition.NormalizeKnownNonCjkLanguage("und"));
         Assert.Null(Recognition.NormalizeKnownNonCjkLanguage("ace"));
     }
 

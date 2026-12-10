@@ -67,8 +67,8 @@ internal static partial class Recognition
     }
 
     /// <summary>
-    /// 将明确的非中/英/日主流外语代码（ISO 639-1 / 639-2）规范化为标准两位代码；
-    /// 未知或冷门代码（如国内压制组常误标给粤语中字的 ace）返回 null，交由 PP-OCRv5 实测识别，避免误跳。
+    /// 将蓝光原盘 .mpls STN_table 中的非中/英/日官方外语代码（ISO 639-2 / 639-1）规范化为标准两位代码，
+    /// 仅在 PP-OCRv5 实测完成且无法识别（如泰语/俄语/希腊语/韩语等模型未覆盖文字）时作兜底显示，不用于跳过扫描。
     /// </summary>
     internal static string? NormalizeKnownNonCjkLanguage(string? trackLanguage)
     {
@@ -126,12 +126,6 @@ internal static partial class Recognition
             _ => null,
         };
     }
-
-    /// <summary>
-    /// 判断带明确语言标签的位图轨道是否应跳过 OCR（仅跳过明确的非中/英/日主流外语，冷门/乱标代码仍走 OCR 实测）。
-    /// </summary>
-    internal static bool ShouldSkipBitmapLanguage(string? trackLanguage)
-        => NormalizeKnownNonCjkLanguage(trackLanguage) is not null;
 
     /// 判断抽样识别结果是否已足够确定（语言明确，且含中文时已区分简繁）。
     /// </summary>

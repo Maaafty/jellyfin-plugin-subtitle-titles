@@ -309,9 +309,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         bool cacheMatches = record is not null && CacheMatches(record, fingerprint, inputs, path, isDisc);
         var cached = cacheMatches ? record!.Tracks : [];
         var tracks = inputs.Where(input => !IsBitmap(input)
-            || (config.EnableBitmapOcr
-                && (disc is null || disc.IsSubtitleInPlaylist(input.Stream.Index))
-                && (disc is not null || !Recognition.ShouldSkipBitmapLanguage(input.Stream.Language)))).ToArray();
+            || (config.EnableBitmapOcr && (disc is null || disc.IsSubtitleInPlaylist(input.Stream.Index)))).ToArray();
         var issues = new List<TrackIssue>();
         foreach (var stream in subtitles)
         {
@@ -320,7 +318,6 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             else if (!inputs.Any(input => ReferenceEquals(input.Stream, stream))) AddIssue(stream, "fileUnavailable");
             else if (!config.EnableBitmapOcr && IsBitmap(format)) AddIssue(stream, "bitmapDisabled");
             else if (disc is not null && !disc.IsSubtitleInPlaylist(stream.Index)) AddIssue(stream, "discPlaylistUnused");
-            else if (disc is null && IsBitmap(format) && Recognition.ShouldSkipBitmapLanguage(stream.Language)) AddIssue(stream, "bitmapLanguageSkipped");
         }
         var episode = season != Guid.Empty ? reuse?.Begin(season, episodeNumber, path, rows) : null;
         bool mkv = Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
@@ -334,16 +331,6 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var stream = input.Stream;
             var saved = Find(cached, stream);
             bool bitmap = IsBitmap(input);
-            // 蓝光原盘 .mpls STN_table 明确标为非中/英/日主流外语时，免 OCR 直接采用官方语言名（消除无谓耗时与证据不足）。
-            if (disc is not null && bitmap
-                && Recognition.NormalizeKnownNonCjkLanguage(disc.PlaylistLanguage(stream.Index) ?? stream.Language) is { } discForeign)
-            {
-                var discEdit = new TrackEdit(stream.Index, stream.Codec, TitleRules.FormatTitle(Language.Unknown, discForeign),
-                    Language.Unknown, AssEffects.None, Languages: discForeign, BitmapVersion: BitmapRecognitionVersion);
-                edits.Add(discEdit);
-                dirty |= discEdit != saved;
-                continue;
-            }
             var refresh = RefreshReason(input, saved, mkv);
             if (refresh is null && DirectCachedEdit(saved) is { } direct)
             {
@@ -398,6 +385,13 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                             ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index, duration, ct).ConfigureAwait(false)
                             : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index), duration, ct).ConfigureAwait(false);
                         var (detected, languages) = await Recognition.DetectBitmap(sampled.Images, tools, work, ct).ConfigureAwait(false);
+                        // 全部轨道均完成 OCR 与片头特效实测；仅在模型无法辨认文字（如泰/俄/希/韩等非中英日文字）时，
+                        // 用蓝光原盘 .mpls STN_table 官方语种兜底，既不跳过任何轨道，也避免满屏证据不足。
+                        if (languages.Length == 0 && disc is not null
+                            && Recognition.NormalizeKnownNonCjkLanguage(disc.PlaylistLanguage(input.Stream.Index) ?? input.Stream.Language) is { } discFallback)
+                        {
+                            languages = discFallback;
+                        }
                         var fxLabel = sampled.Effects == AssEffects.Full ? "Full" : null;
                         if (languages.Length == 0)
                         {
