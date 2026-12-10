@@ -136,8 +136,28 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         if (source is null) return false;
         var state = Path.Combine(paths.DataPath, StateDirectory);
         Directory.CreateDirectory(state);
-        await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
-        return true;
+        bool standalone = !ScanProgressHub.IsActive;
+        if (standalone) ScanProgressHub.ScanStarted("subtitle", 1);
+        string status = "Completed";
+        try
+        {
+            await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            status = "Cancelled";
+            throw;
+        }
+        catch
+        {
+            status = "Failed";
+            throw;
+        }
+        finally
+        {
+            if (standalone) ScanProgressHub.ScanFinished("subtitle", status, 1, 1);
+        }
     }
 
     private async Task<bool> ScanMediaSourceAsync(BaseItem item, MediaBrowser.Model.Dto.MediaSourceInfo source, int sourceCount,

@@ -230,6 +230,9 @@
       --m-dv: #38bdf8;
     }
 
+    /* 保证 HTML hidden 属性优先级高于 display: grid / flex / block，收起后彻底不留空框 */
+    .maftySubtitleTitlesPage [hidden] { display: none !important; }
+
     .maftySubtitleTitlesPage .maftyShell {
       max-width: 1440px;
       margin: 0 auto;
@@ -396,6 +399,7 @@
     }
     .maftySubtitleTitlesPage .maftyLiveTaskBadge { background: rgba(0, 164, 220, .22); color: #7dd3fc; }
     .maftySubtitleTitlesPage .maftyLivePhaseBadge { background: rgba(168, 85, 247, .2); color: #d8b4fe; }
+    .maftySubtitleTitlesPage .maftyLivePhaseBadge.is-done { background: rgba(56, 193, 114, .2); color: #86efac; }
     .maftySubtitleTitlesPage .maftyLiveItemTitle {
       font-size: 1em;
       font-weight: 700;
@@ -920,6 +924,7 @@
       phase_discProbe: ['Blu-ray probe', '读取蓝光播放列表'],
       scanningNow: ['Scanning', '扫描中'],
       trackProgress: ['Track', '轨道'],
+      playlistProgress: ['Playlist', '播放列表'],
       statSubtitles: ['Subtitles scanned', '字幕片源覆盖'],
       statEffects: ['Effects tracks', '特效字幕轨'],
       statDiscs: ['Blu-ray discs', '蓝光原盘'],
@@ -1132,7 +1137,9 @@
         return node;
       };
       const sameId = (a, b) => Boolean(a && b) && String(a).replace(/-/g, '').toLowerCase() === String(b).replace(/-/g, '').toLowerCase();
-      const imageUrl = (id, width = 320) => ApiClient.getUrl('Items/' + id + '/Images/Primary', { maxWidth: width, quality: 88 });
+      const imageUrl = (id, width = 320) => ApiClient.getUrl('Items/' + String(id).replace(/-/g, '') + '/Images/Primary', { maxWidth: width, quality: 88 });
+      livePosterImg.onerror = () => { livePosterImg.hidden = true; livePosterFallback.hidden = false; };
+      drawerThumbImg.onerror = () => { drawerThumbImg.hidden = true; drawerThumbFallback.hidden = false; };
       const formatDuration = sec => {
         const total = Math.max(0, Math.round(sec || 0));
         const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
@@ -1240,35 +1247,42 @@
             livePosterFallback.hidden = false;
           }
           const phaseKey = 'phase_' + (tr?.Phase || cur.Phase || '');
-          livePhaseBadge.textContent = copy[phaseKey] ? t(phaseKey) : (liveState.active ? t('scanningNow') : t('liveFinished'));
+          livePhaseBadge.classList.toggle('is-done', !liveState.active);
+          livePhaseBadge.textContent = !liveState.active
+            ? t('Completed')
+            : (copy[phaseKey] ? t(phaseKey) : t('scanningNow'));
           if (tr && tr.Type === 'track_started') {
             const idxText = tr.TrackIndex != null ? '#' + tr.TrackIndex : '';
             const codecText = tr.Codec ? ' (' + tr.Codec.toUpperCase() + ')' : '';
             const detailText = tr.Detail ? ' · ' + tr.Detail : '';
             liveTrackLine.textContent = t('trackProgress') + ' ' + idxText + codecText + detailText;
           } else if (tr && tr.Type === 'track_done') {
-            const idxText = tr.TrackIndex != null ? '#' + tr.TrackIndex + ' ' : '';
+            const isDiscEv = tr.TaskKind === 'disc';
+            const prefix = isDiscEv
+              ? t('playlistProgress') + (tr.Detail ? ' ' + tr.Detail + ' ' : ' ')
+              : t('trackProgress') + (tr.TrackIndex != null ? ' #' + tr.TrackIndex + ' ' : ' ');
             const res = tr.DetectedTitle || (tr.Detail && copy[tr.Detail] ? t(tr.Detail) : tr.Detail) || t(tr.Status || 'insufficient');
             const fx = tr.Effects === 'Full' ? ' · FX' : '';
-            liveTrackLine.textContent = t('trackProgress') + ' ' + idxText + '→ ' + res + fx;
+            liveTrackLine.textContent = prefix + '→ ' + res + fx;
           } else {
-            liveTrackLine.textContent = cur.Detail || '';
+            liveTrackLine.textContent = cur.Detail || cur.DolbyVisionLabel || (liveState.active ? '' : t('Completed'));
           }
           const trackTotal = tr?.TrackTotal || cur.TrackTotal || 0;
           const trackDone = tr?.TrackDone || 0;
-          const itemPct = trackTotal > 0 ? Math.min(100, Math.round((trackDone / trackTotal) * 100)) : (liveState.active ? 15 : 100);
+          const itemPct = !liveState.active ? 100 : (trackTotal > 0 ? Math.min(100, Math.round((trackDone / trackTotal) * 100)) : 15);
           liveItemFill.style.width = itemPct + '%';
-          liveItemPct.textContent = trackTotal > 0 ? trackDone + ' / ' + trackTotal : '';
+          liveItemPct.textContent = !liveState.active ? '100%' : (trackTotal > 0 ? trackDone + ' / ' + trackTotal : '');
         } else {
           livePosterBtn.disabled = true;
           livePosterImg.hidden = true;
           livePosterFallback.hidden = false;
-          livePhaseBadge.textContent = liveState.active ? t('scanningNow') : t('liveFinished');
+          livePhaseBadge.classList.toggle('is-done', !liveState.active);
+          livePhaseBadge.textContent = liveState.active ? t('scanningNow') : t('Completed');
           liveItemTitle.textContent = liveState.active ? t('liveIdleCurrent') : t('liveFinished');
           liveItemFile.textContent = '';
           liveTrackLine.textContent = '';
           liveItemFill.style.width = liveState.active ? '0%' : '100%';
-          liveItemPct.textContent = '';
+          liveItemPct.textContent = liveState.active ? '' : '100%';
         }
 
         const total = Math.max(0, liveState.totalItems || 0);
@@ -1294,7 +1308,7 @@
           let icon = '·', iconCls = 'maftyFeedIcon', summary = '';
           if (ev.Type === 'track_done') {
             const hasFx = ev.Effects === 'Full';
-            const ok = ev.Status === 'detected' || ev.Status === 'confirmed';
+            const ok = ev.Status === 'detected' || ev.Status === 'confirmed' || ev.Status === 'no-enhancement-layer';
             icon = ev.Status === 'failed' ? '✕' : ok ? (hasFx ? '★' : '✓') : '!';
             iconCls += ev.Status === 'failed' ? ' is-err' : hasFx ? ' is-fx' : ok ? ' is-ok' : ' is-warn';
             const idx = ev.TrackIndex != null ? ' #' + ev.TrackIndex : (ev.Detail ? ' ' + ev.Detail : '');
@@ -1630,8 +1644,8 @@
         if (ev.Type === 'item_started') {
           liveState.active = true;
           liveState.taskKind = ev.TaskKind || liveState.taskKind;
-          liveState.doneItems = ev.DoneItems ?? liveState.doneItems;
-          liveState.totalItems = Math.max(liveState.totalItems || 0, ev.TotalItems || 0);
+          liveState.doneItems = ev.DoneItems ?? 0;
+          if (ev.TotalItems > 0) liveState.totalItems = ev.TotalItems;
           liveState.currentItem = ev;
           liveState.currentTrack = null;
           renderLiveDeck();
@@ -1681,8 +1695,8 @@
           return;
         }
         if (ev.Type === 'item_done') {
-          liveState.doneItems = Math.max(liveState.doneItems || 0, ev.DoneItems || 0);
-          liveState.totalItems = Math.max(liveState.totalItems || 0, ev.TotalItems || 0);
+          if (ev.TotalItems > 0) liveState.totalItems = ev.TotalItems;
+          liveState.doneItems = ev.DoneItems ?? liveState.doneItems;
           if (sameId(liveState.currentItem?.SourceId, ev.SourceId)) liveState.currentItem = ev;
           liveState.recent.unshift(ev);
           if (liveState.recent.length > 36) liveState.recent.length = 36;
@@ -1713,12 +1727,13 @@
         }
         if (ev.Type === 'scan_finished') {
           liveState.active = false;
-          liveState.doneItems = ev.DoneItems ?? liveState.doneItems;
-          liveState.totalItems = ev.TotalItems ?? liveState.totalItems;
+          if (ev.TotalItems > 0) liveState.totalItems = ev.TotalItems;
+          liveState.doneItems = ev.DoneItems ?? liveState.totalItems;
           liveState.currentTrack = null;
           liveState.recent.unshift(ev);
           if (liveState.recent.length > 36) liveState.recent.length = 36;
-          userExpandedFeed = true;
+          for (const card of postersWrap.querySelectorAll('.maftyPoster.is-scanning'))
+            card.classList.remove('is-scanning');
           renderLiveDeck();
           void refreshAll();
         }

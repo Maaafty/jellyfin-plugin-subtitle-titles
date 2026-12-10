@@ -84,6 +84,11 @@ public static class ScanProgressHub
             channel.Writer.TryComplete();
     }
 
+    internal static bool IsActive
+    {
+        get { lock (Gate) return _active; }
+    }
+
     internal static Snapshot GetSnapshot()
     {
         lock (Gate) return CaptureSnapshotLocked();
