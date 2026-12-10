@@ -1036,25 +1036,25 @@
       discPlaylistCount: ['playlists', '个播放列表'],
       discEvidenced: ['Main feature editions', '正片版本'],
       discCandidates: ['Other playlist candidates', '其他候选播放列表'],
-      discAuthored: ['Disc menu', '官方菜单'],
-      discNavigation: ['HDMV nav', '导航入口'],
+      discAuthored: ['Main feature', '主正片'],
+      discNavigation: ['Main feature', '主正片'],
       discCandidate: ['Candidate', '候选'],
       discMainPlaylist: ['Main playlist', '主播放列表'],
       discDuration: ['Duration', '正片时长'],
-      discAudioSummary: ['Audio tracks', '原盘音轨'],
+      discAudioSummary: ['Audio & subtitles', '音轨与字幕'],
       discChapters: ['chapters', '章'],
-      discSubtitles: ['disc subs', '条原盘字幕'],
-      discTracksUnit: ['tracks', '条'],
-      discDvFelDesc: ['Full dual-layer enhancement (full Blu-ray Dolby Vision)', '双层完整增强层 · 满血原盘杜比视界'],
-      discDvMelDesc: ['Minimum enhancement layer Dolby Vision', '双层最小增强层 · 杜比视界'],
+      discSubtitles: ['subs', '字幕'],
+      discTracksUnit: ['audio', '音轨'],
+      discDvFelDesc: ['Full dual-layer Blu-ray Dolby Vision (FEL)', '原盘杜比视界（完整双层 FEL）'],
+      discDvMelDesc: ['Minimum enhancement layer Dolby Vision (MEL)', '原盘杜比视界（基础双层 MEL）'],
       discDvGenericDesc: ['Dolby Vision confirmed on main playlist', '主播放列表已确认杜比视界'],
-      discNoDvTitle: ['Standard Blu-ray (No DV enhancement)', '无杜比视界增强层'],
-      discNoDvDesc: ['Standard HDR10 / SDR Blu-ray video stream', '标准 HDR10 / 蓝光视频流，不含杜比视界增强层'],
+      discNoDvTitle: ['No Dolby Vision', '无杜比视界'],
+      discNoDvDesc: ['Standard Blu-ray video (HDR10 or HD, without Dolby Vision)', '标准蓝光画质（HDR10 或高清），不含杜比视界'],
       discPendingTitle: ['Not yet probed', '尚未探测蓝光规格'],
       discPendingDesc: ['Click "Rescan" above to inspect playlists and Dolby Vision.', '点击上方「重新扫描」即可探测杜比视界与播放列表。'],
       discConfirmed: ['Dolby Vision Profile', '杜比视界 Profile'],
       discUnconfirmed: ['Dolby Vision unconfirmed', '无法确认杜比视界'],
-      discNoEnhancement: ['No DV enhancement', '无 DV 增强层'],
+      discNoEnhancement: ['No Dolby Vision', '无杜比视界'],
       discFailed: ['Probe failed', '探测失败'],
       mediaScanLabel: ['Media scan', '媒体扫描'],
       detected: ['Identified', '已识别'],
@@ -1544,7 +1544,7 @@
           heroTitleText = t('discNoDvTitle');
           heroDescText = t('discNoDvDesc');
           badgeText = t('discNoEnhancement');
-          badgeCls = 'maftyPill is-ok';
+          badgeCls = 'maftyPill';
         } else if (st === 'failed') {
           heroTitleText = t('discFailed');
           heroDescText = '';
@@ -1574,6 +1574,16 @@
           const subCount = primary.SubtitleLanguages?.length || 0;
           addSpec(t('discAudioSummary'), audioCount + ' ' + t('discTracksUnit') + (subCount > 0 ? ' · ' + subCount + ' ' + t('discSubtitles') : ''));
           hero.append(specs);
+          // 单正片版本时把音轨标签直接并入总览卡，避免下面再重复画一张一模一样的版本卡片
+          if (evidenced.length <= 1 && primary.AudioTracks?.length) {
+            const tags = el('div', null, 'maftyAudioTags');
+            for (const a of primary.AudioTracks.slice(0, 8)) {
+              const label = [a.Codec, a.Channels, a.Language?.toUpperCase()].filter(Boolean).join(' · ');
+              if (label) tags.append(el('span', label, 'maftyAudioTag'));
+            }
+            if (primary.AudioTracks.length > 8) tags.append(el('span', '+' + (primary.AudioTracks.length - 8), 'maftyAudioTag'));
+            hero.append(tags);
+          }
         }
         discEditions.append(hero);
 
@@ -1591,7 +1601,7 @@
               : 'DV';
             top.append(el('span', dvText, 'maftyPill is-dv'));
           } else if (ed.Status === 'no-enhancement-layer') {
-            top.append(el('span', t('discNoEnhancement'), 'maftyPill is-ok'));
+            top.append(el('span', t('discNoEnhancement'), 'maftyPill'));
           } else if (ed.Status === 'failed') {
             top.append(el('span', t('discFailed'), 'maftyPill is-err'));
           } else if (ed.Status === 'unknown') {
@@ -1616,7 +1626,8 @@
           return box;
         };
 
-        if (evidenced.length > 0) {
+        // 仅在存在多个正片版本时才展示分版本清单，单版本已完整合入上方总览卡，不重复展示两遍
+        if (evidenced.length > 1) {
           discEditions.append(el('div', t('discEvidenced') + ' (' + evidenced.length + ')', 'maftyDiscGroupTitle'));
           for (const ed of evidenced) discEditions.append(buildEditionCard(ed));
         }
@@ -1629,7 +1640,7 @@
             for (const ed of candidates) body.append(buildEditionCard(ed));
             fold.append(sum, body);
             discEditions.append(fold);
-          } else {
+          } else if (candidates.length > 1) {
             discEditions.append(el('div', t('discCandidates') + ' (' + candidates.length + ')', 'maftyDiscGroupTitle'));
             for (const ed of candidates) discEditions.append(buildEditionCard(ed));
           }
