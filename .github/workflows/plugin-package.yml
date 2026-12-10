@@ -1,12 +1,6 @@
 name: Build Jellyfin plugin package
 
 on:
-  push:
-    paths:
-      - 'Server/SubtitleTitles/**'
-      - 'Server/SubtitleTitles.Tests/**'
-      - '.github/workflows/plugin-package.yml'
-      - '.github/verify-ocr.sh'
   workflow_dispatch:
     inputs:
       publish_release:
@@ -56,14 +50,14 @@ jobs:
             -v "$PWD/.github/verify-ocr.sh:/verify-ocr.sh:ro" \
             debian:bookworm-slim /bin/bash /verify-ocr.sh
 
-          curl -fsSL --retry 3 "$RELEASES/v1.14.0/manifest.json" -o "$RUNNER_TEMP/previous-manifest.json"
+          curl -fsSL --retry 3 "$RELEASES/v1.15.0/manifest.json" -o "$RUNNER_TEMP/previous-manifest.json"
           archive="mafty-subtitle-titles-$version-linux-x64.zip"
           source_tar="mafty-subtitle-titles-$version-linux-x64-dependency-sources.tar"
           jq -e --arg version "$version.0" --arg url "$RELEASES/v$version/$archive" \
             --arg checksum "$(md5sum "release/$archive" | cut -d' ' -f1)" --arg timestamp "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-            --arg changelog "Upgrade bitmap subtitle OCR to PP-OCRv5 Mobile (ONNX Runtime) with native Simplified/Traditional Chinese, English and Japanese bilingual recognition, plus sampled extraction for large embedded text subtitles. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
-            'if .[0].versions[0].version == "1.14.0.0" and ([.[0].versions[].version] | index($version) | not) then
-                .[0].description = "Identify and optionally rename subtitle tracks (fastText + PP-OCRv5), and detect Dolby Vision (FEL/MEL) on Blu-ray ISO/BDMV for mReel without changing media files. Linux x86-64."
+            --arg changelog "Switch to a 100% read-only inspection architecture (no Jellyfin database writes, no keyword/conflict title rewriting), output clean detected language names directly for mReel, and add adaptive per-track offset sampling for large embedded text subtitles alongside PP-OCRv5 Mobile bitmap OCR. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
+            'if .[0].versions[0].version == "1.15.0.0" and ([.[0].versions[].version] | index($version) | not) then
+                .[0].description = "Read-only Jellyfin companion plugin for mReel: identify subtitle languages and ASS effects (fastText + PP-OCRv5), and detect Dolby Vision (FEL/MEL) on Blu-ray ISO/BDMV without modifying media files or Jellyfin metadata. Linux x86-64."
                 | .[0].versions |= ([{version: $version, targetAbi: .[0].targetAbi, sourceUrl: $url, checksum: $checksum, timestamp: $timestamp, changelog: $changelog}] + .)
              else error("unexpected baseline catalog") end' "$RUNNER_TEMP/previous-manifest.json" > release/manifest.json
       - uses: actions/upload-artifact@v4

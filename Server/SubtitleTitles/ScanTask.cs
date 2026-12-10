@@ -19,7 +19,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
 {
     public string Name => "Identify subtitle track titles";
     public string Key => TaskKey;
-    public string Description => "Inspect subtitle content and preview, apply or restore track titles.";
+    public string Description => "Inspect subtitle content and cache detected languages and ASS effects for mReel without modifying Jellyfin metadata.";
     public string Category => "Library";
     public IEnumerable<TaskTriggerInfo> GetDefaultTriggers() => [];
 
@@ -28,22 +28,19 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     private const int BitmapEvidenceVersion = 2;
     private const int PreviousBitmapRecognitionVersion = 4;
     private const int BitmapRecognitionVersion = 5;
-    internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TitleChange[]? TitleHistory = null,
-        TrackIssue[]? Issues = null, string? SourceIssue = null);
+
+    internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null, string? SourceIssue = null);
     internal sealed record TrackIssue(int Index, string? Codec, string Reason);
-    internal sealed record TrackIdentity(string Path, long Size, int Index, string Codec, bool External,
-        string? Language, string? TimeBase, bool Default, bool Forced, bool Sdh);
-    internal sealed record TitleChange(TrackIdentity Track, string? Original, string? Applied, string? Pending = null, bool HasPending = false);
-    internal sealed record TrackEdit(int Index, string Codec, string? Original, string? Proposed, Language Language, AssEffects? Effect, bool Conflict,
-        bool Reused = false, string? Previous = null, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0,
-        bool BitmapScriptReviewAttempted = false);
+    internal sealed record TrackEdit(int Index, string Codec, string? Proposed, Language Language, AssEffects? Effect,
+        bool Reused = false, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0);
     private sealed record Input(MediaStream Stream, string Path, string Format);
+
     private static bool IsBitmap(Input input) => IsBitmap(input.Format);
     private static bool IsBitmap(string format) => format is "sup" or "dvd" or "dvb" or "xsub";
+
     private static bool CurrentBitmapResult(TrackEdit edit, bool refreshMkvInconclusive) => edit.BitmapVersion == BitmapRecognitionVersion
         || edit.BitmapVersion == PreviousBitmapRecognitionVersion
         || (edit.BitmapVersion == BitmapEvidenceVersion && !(refreshMkvInconclusive && edit.BitmapInconclusive))
-        // Keep earlier directly inspected multilingual results rather than resampling every such track on upgrade.
         || (edit is { Reused: false, BitmapInconclusive: false } && edit.Languages?.Contains(',') == true);
 
     internal static bool ShouldReviewBitmapScript(Language detected, string? languages)
@@ -60,9 +57,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var config = plugin.Configuration;
         var tools = plugin.Tools;
-        if (!config.RestoreTitles && (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable)))
-            throw new InvalidOperationException("The bundled subtitle tools are missing or incompatible. Install the Linux x86-64 package.");
-        bool bitmapReviewAvailable = !config.RestoreTitles && config.EnableBitmapOcr && tools.BitmapBestModelsAvailable;
+        if (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable))
+            throw new InvalidOperationException("The bundled subtitle tools are missing or incompatible. Install the Linux x86-64 or ARM64 package.");
         var state = Path.Combine(paths.DataPath, StateDirectory);
         Directory.CreateDirectory(state);
         var libraryIds = library.GetVirtualFolders().Select(folder => Guid.TryParse(folder.ItemId, out var id) ? id : Guid.Empty).ToHashSet();
@@ -80,10 +76,9 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         var query = ScanQuery([BaseItemKind.Movie, BaseItemKind.Episode]);
         int count = library.GetCount(query), done = 0;
         var visited = new HashSet<Guid>();
-        var reuse = config.ReuseSeasonSubtitles && !config.RestoreTitles ? new SeasonReuse() : null;
+        var reuse = config.ReuseSeasonSubtitles ? new SeasonReuse() : null;
         if (reuse is not null)
-            await LoadSeasonEvidence(ScanQuery([BaseItemKind.Episode]), state, config.EnableBitmapOcr, bitmapReviewAvailable,
-                reuse, cancellationToken).ConfigureAwait(false);
+            await LoadSeasonEvidence(ScanQuery([BaseItemKind.Episode]), state, config.EnableBitmapOcr, reuse, cancellationToken).ConfigureAwait(false);
         while (true)
         {
             var page = library.GetItemList(query);
@@ -95,8 +90,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 foreach (var source in sources)
                 {
                     if (!Guid.TryParse(source.Id, out var id) || !visited.Add(id)) continue;
-                    await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, bitmapReviewAvailable,
-                        reuse, cancellationToken).ConfigureAwait(false);
+                    await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse, cancellationToken).ConfigureAwait(false);
                 }
                 progress.Report(Math.Min(99, 100.0 * ++done / Math.Max(1, count)));
             }
@@ -106,29 +100,26 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     }
 
     /// <summary>
-    /// 供单片源手动触发和入库增量扫描复用的单片源扫描入口。
+    /// 供单片源手动触发和入库增量扫描复用的纯只读单片源扫描入口。
     /// </summary>
     internal async Task<bool> ScanSingleSourceAsync(BaseItem item, Guid sourceId, PluginConfiguration config, CancellationToken ct)
     {
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var tools = plugin.Tools;
-        if (!config.RestoreTitles && (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable)))
+        if (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable))
             throw new InvalidOperationException("The bundled subtitle tools are missing or incompatible.");
         var sources = item.GetMediaSources(false);
         var source = sources.FirstOrDefault(entry => Guid.TryParse(entry.Id, out var id) && id == sourceId);
         if (source is null) return false;
         var state = Path.Combine(paths.DataPath, StateDirectory);
         Directory.CreateDirectory(state);
-        bool bitmapReviewAvailable = !config.RestoreTitles && config.EnableBitmapOcr && tools.BitmapBestModelsAvailable;
-        await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, bitmapReviewAvailable,
-            reuse: null, ct).ConfigureAwait(false);
+        await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, ct).ConfigureAwait(false);
         return true;
     }
 
     private async Task ScanMediaSourceAsync(BaseItem item, MediaBrowser.Model.Dto.MediaSourceInfo source, int sourceCount,
-        string state, PluginConfiguration config, BundledTools tools, bool bitmapReviewAvailable, SeasonReuse? reuse, CancellationToken ct)
+        string state, PluginConfiguration config, BundledTools tools, SeasonReuse? reuse, CancellationToken ct)
     {
-        // 多版本影片每个版本都有独立的数据库行，必须使用 source.Id 对应的轨道。
         if (!Guid.TryParse(source.Id, out var id) || source.Path is not { } path || !Path.IsPathFullyQualified(path))
             return;
         var episode = item as Episode;
@@ -150,7 +141,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             try
             {
                 await Scan(id, title, path, TimeSpan.FromTicks(ticks).TotalSeconds,
-                    state, config, tools, bitmapReviewAvailable, season, number.GetValueOrDefault(), reuse, skipReuse, ct)
+                    state, config, tools, season, number.GetValueOrDefault(), reuse, skipReuse, ct)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -162,13 +153,11 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
 
         async Task RecordSourceIssue(string issue)
         {
-            if (config.RestoreTitles) return;
             var file = Path.Combine(state, id.ToString("N") + ".json");
             try
             {
                 var old = await ReadRecord(file, ct).ConfigureAwait(false);
-                await SaveRecord(file, (old ?? new("", [])) with { SourceIssue = issue }, ct)
-                    .ConfigureAwait(false);
+                await SaveRecord(file, (old ?? new("", [])) with { SourceIssue = issue }, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             { log.LogWarning(ex, "Could not store subtitle scan status: {Title} [{File}]", title, Path.GetFileName(path)); }
@@ -188,10 +177,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         _ => null,
     };
 
-    private async Task LoadSeasonEvidence(InternalItemsQuery query, string state, bool bitmapEnabled, bool bitmapReviewAvailable,
-        SeasonReuse reuse, CancellationToken ct)
+    private async Task LoadSeasonEvidence(InternalItemsQuery query, string state, bool bitmapEnabled, SeasonReuse reuse, CancellationToken ct)
     {
-        // A later episode's direct cache can veto reuse before an earlier episode is scanned or written.
         var visited = new HashSet<Guid>();
         int offset = 0;
         while (true)
@@ -227,16 +214,15 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                             var stream = input.Stream;
                             if (stream.IsExternal || (IsBitmap(input) && !bitmapEnabled)
                                 || record.Issues?.Any(issue => issue.Index == stream.Index && issue.Codec == stream.Codec) == true) continue;
-                            var saved = Prior(record.Tracks, stream);
-                            if (BitmapRefreshReason(input, saved, mkv, bitmapReviewAvailable) is not null
-                                || DirectCachedEdit(saved, stream) is not { } direct) continue;
-                            sample ??= reuse.Begin(episode.SeasonId, number.GetValueOrDefault(), path, rows, record.Tracks);
+                            var saved = Find(record.Tracks, stream);
+                            if (BitmapRefreshReason(input, saved, mkv) is not null
+                                || DirectCachedEdit(saved) is not { } direct) continue;
+                            sample ??= reuse.Begin(episode.SeasonId, number.GetValueOrDefault(), path, rows);
                             sample.Observe(direct);
                         }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        // Leave source issue reporting and title ownership changes to the normal scan.
                         log.LogDebug(ex, "Could not preload subtitle season evidence for {SourceId}", id);
                     }
                 }
@@ -247,7 +233,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     }
 
     private async Task Scan(Guid id, string title, string path, double duration, string state, PluginConfiguration config, BundledTools tools,
-        bool bitmapReviewAvailable, Guid season, int episodeNumber, SeasonReuse? reuse, string? skipReuse, CancellationToken ct)
+        Guid season, int episodeNumber, SeasonReuse? reuse, string? skipReuse, CancellationToken ct)
     {
         var recordPath = Path.Combine(state, id.ToString("N") + ".json");
         var record = await ReadRecord(recordPath, ct).ConfigureAwait(false);
@@ -257,14 +243,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         if (!string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal)) return;
         var iso = DiscVolume.IsIso(path);
         var inputs = Inputs(subtitles, path, iso);
-        var identities = UniqueIdentities(path, subtitles);
-        var titleHistory = (record?.TitleHistory ?? []).ToDictionary(change => change.Track);
-        if (config.RestoreTitles && record?.TitleHistory is not null)
-        {
-            Restore(id, title, path, titleHistory, ct);
-            return;
-        }
-        if (iso && !config.EnableBitmapOcr && !config.RestoreTitles)
+        if (iso && !config.EnableBitmapOcr)
         {
             await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "bitmapDisabled" }, ct).ConfigureAwait(false);
             return;
@@ -274,8 +253,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         {
             if (inputs.Length == 0)
             {
-                if (!config.RestoreTitles)
-                    await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "fileUnavailable" }, ct).ConfigureAwait(false);
+                await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "fileUnavailable" }, ct).ConfigureAwait(false);
                 return;
             }
             var stamp = DiscVolume.Stamp.Read(path)
@@ -286,29 +264,6 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         }
         var fingerprint = Fingerprint(path, inputs, disc);
         bool cacheMatches = record is not null && CacheMatches(record, fingerprint, inputs, path, iso);
-        // An added sidecar changes the evidence fingerprint. For legacy migration only,
-        // first try the old set of cached tracks without the new sidecar.
-        bool legacyMatches = record is { TitleHistory: null } && (cacheMatches || (!iso &&
-            record.Fingerprint == Fingerprint(path, inputs.Where(input => Find(record.Tracks, input.Stream) is not null).ToArray())));
-        if (record is not null && legacyMatches)
-        {
-            foreach (var stream in subtitles)
-            {
-                if (Find(record.Tracks, stream) is not { } edit || stream.Title == edit.Original || !Matches(edit, stream.Title)
-                    || !identities.TryGetValue(stream.Index, out var key)) continue;
-                titleHistory[key] = new(key, edit.Original, stream.Title);
-            }
-            if (titleHistory.Count != 0)
-            {
-                record = record with { TitleHistory = titleHistory.Values.ToArray() };
-                await SaveRecord(recordPath, record, ct).ConfigureAwait(false);
-            }
-        }
-        if (config.RestoreTitles)
-        {
-            Restore(id, title, path, titleHistory, ct);
-            return;
-        }
         var cached = cacheMatches ? record!.Tracks : [];
         var tracks = inputs.Where(input => !IsBitmap(input) || config.EnableBitmapOcr).ToArray();
         var issues = new List<TrackIssue>();
@@ -319,7 +274,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             else if (!inputs.Any(input => ReferenceEquals(input.Stream, stream))) AddIssue(stream, "fileUnavailable");
             else if (!config.EnableBitmapOcr && IsBitmap(format)) AddIssue(stream, "bitmapDisabled");
         }
-        var episode = season != Guid.Empty ? reuse?.Begin(season, episodeNumber, path, rows, cached) : null;
+        var episode = season != Guid.Empty ? reuse?.Begin(season, episodeNumber, path, rows) : null;
         bool mkv = Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
         var edits = new List<TrackEdit>(tracks.Length);
         var selected = new List<Input>();
@@ -331,14 +286,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var stream = input.Stream;
             var saved = Find(cached, stream);
             bool bitmap = IsBitmap(input);
-            var bitmapRefresh = BitmapRefreshReason(input, saved, mkv, bitmapReviewAvailable, iso);
-            // Keep the old record for restore, but never use its classification to authorize a season inference or write.
-            if (bitmapRefresh is not null && saved is not null && !Matches(saved, stream.Title))
-            {
-                cachedCount++;
-                continue;
-            }
-            if (bitmapRefresh is null && DirectCachedEdit(saved, stream) is { } direct)
+            var bitmapRefresh = BitmapRefreshReason(input, saved, mkv);
+            if (bitmapRefresh is null && DirectCachedEdit(saved) is { } direct)
             {
                 dirty |= direct != saved;
                 edits.Add(direct);
@@ -347,13 +296,9 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             }
             var decision = bitmapRefresh is not null
                 ? new SeasonReuse.Decision(null, bitmapRefresh)
-                : saved is not null && !Matches(saved, stream.Title)
-                    ? new SeasonReuse.Decision(null, "title changed outside the plugin")
-                    : saved is { Reused: false, Languages: null }
-                        ? new SeasonReuse.Decision(null, "language list missing") // Preserve the direct result until reinspection.
-                        : saved is null && Owned(stream) is not null
-                            ? default // Reinspect, but retain the pre-plugin title independently of evidence.
-                            : episode?.Suggest(stream, saved) ?? default;
+                : saved is { Reused: false, Languages: null }
+                    ? new SeasonReuse.Decision(null, "language list missing")
+                    : episode?.Suggest(stream, saved) ?? default;
             if (decision.Edit is { } inference)
             {
                 if (bitmap) inference = inference with { BitmapVersion = BitmapRecognitionVersion };
@@ -366,7 +311,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 reasons[reason] = reasons.GetValueOrDefault(reason) + 1;
             selected.Add(input);
         }
-        // Cached evidence was already considered in preflight. Only add newly inspected results below.
+
         int firstInspectedEdit = edits.Count;
         if (selected.Count > 0)
         {
@@ -385,21 +330,17 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                     try
                     {
                         var images = disc is null
-                            ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index,
-                                duration, ct).ConfigureAwait(false)
-                            : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index),
-                                duration, ct).ConfigureAwait(false);
+                            ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index, duration, ct).ConfigureAwait(false)
+                            : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index), duration, ct).ConfigureAwait(false);
                         var (detected, languages) = await Recognition.DetectBitmap(images, tools, work, ct).ConfigureAwait(false);
                         if (languages.Length == 0)
                         {
-                            var prior = Find(cached, input.Stream);
-                            var original = Original(input.Stream, prior);
-                            edits.Add(new TrackEdit(input.Stream.Index, input.Stream.Codec, original, original,
-                                Language.Unknown, AssEffects.None, false, Languages: "", BitmapInconclusive: true,
+                            edits.Add(new TrackEdit(input.Stream.Index, input.Stream.Codec, null,
+                                Language.Unknown, AssEffects.None, Languages: "", BitmapInconclusive: true,
                                 BitmapVersion: BitmapRecognitionVersion));
-                            log.LogInformation("Bitmap subtitle unchanged: {Title} track {Track} – sampled evidence insufficient", title, input.Stream.Index);
+                            log.LogInformation("Bitmap subtitle inconclusive: {Title} track {Track} – sampled evidence insufficient", title, input.Stream.Index);
                         }
-                        else AddEdit(input.Stream, detected, AssEffects.None, languages, BitmapRecognitionVersion, bitmapScriptReviewAttempted: true);
+                        else AddEdit(input.Stream, detected, AssEffects.None, languages, BitmapRecognitionVersion);
                     }
                     catch (Exception ex) when (IsScanError(ex))
                     {
@@ -407,32 +348,125 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                         log.LogInformation("Bitmap subtitle failed: {Title} track {Track} – {Reason}", title, input.Stream.Index, ex.Message);
                     }
                 }
+
                 foreach (var group in selected.Where(input => !IsBitmap(input)).GroupBy(input => input.Path, StringComparer.Ordinal))
                 {
                     var groupInputs = group.ToArray();
                     bool isEmbeddedGroup = !groupInputs[0].Stream.IsExternal;
                     long fileBytes = isEmbeddedGroup ? new FileInfo(group.Key).Length : 0;
-                    var windows = isEmbeddedGroup ? Recognition.TextSampleWindows(duration, fileBytes) : [];
+                    var primaryWindows = isEmbeddedGroup ? Recognition.TextSampleWindows(duration, fileBytes) : [];
 
-                    var extractedResults = new Dictionary<int, (List<string> Cues, AssEffects Effects)>();
-                    bool sampledOk = false;
-                    if (windows.Length > 0)
+                    var pendingFullExtract = new List<Input>();
+                    if (primaryWindows.Length > 0)
                     {
-                        sampledOk = await TryExtractSampledTextAsync(group.Key, groupInputs, windows, work, extractedResults, ct).ConfigureAwait(false);
-                        // 若跳读抽样未抽到足够对白（如无索引容器或极稀疏对白），自动回退全量提取以保精度。
-                        if (sampledOk && groupInputs.Any(input => !extractedResults.TryGetValue(input.Stream.Index, out var res) || res.Cues.Count < 8))
+                        // 首轮 5 窗口轻抽样：若某窗失败或全员 0 对白（踩到片头/片尾/静音段），就地向片内偏移 ±5% 重试一次。
+                        var rawSamples = new Dictionary<int, List<string>>();
+                        int primaryOk = 0;
+                        for (int w = 0; w < primaryWindows.Length; w++)
                         {
-                            log.LogDebug("Sampled text subtitle cues too sparse for {Title} [{File}]; falling back to full extract",
-                                title, Path.GetFileName(group.Key));
-                            extractedResults.Clear();
-                            sampledOk = false;
+                            var (ok, cuesAdded) = await ExtractSingleSampleWindowAsync(
+                                group.Key, groupInputs, primaryWindows[w], work, $"p{w}", rawSamples, ct).ConfigureAwait(false);
+                            if (!ok || cuesAdded == 0)
+                            {
+                                if (Recognition.ShiftedRetryWindow(duration, primaryWindows[w].StartSeconds) is { } shifted)
+                                {
+                                    var (retryOk, _) = await ExtractSingleSampleWindowAsync(
+                                        group.Key, groupInputs, shifted, work, $"r{w}", rawSamples, ct).ConfigureAwait(false);
+                                    ok |= retryOk;
+                                }
+                            }
+                            if (ok) primaryOk++;
+                        }
+
+                        if (primaryOk < 3)
+                        {
+                            pendingFullExtract.AddRange(groupInputs);
+                        }
+                        else
+                        {
+                            var unresolved = new List<Input>();
+                            var latestDecisions = new Dictionary<int, (Language Detected, string Languages, AssEffects Effects, int CueCount)>();
+                            foreach (var input in groupInputs)
+                            {
+                                var (cues, effects) = ParseSampledText(input.Format, rawSamples.GetValueOrDefault(input.Stream.Index));
+                                try
+                                {
+                                    var (detected, languages) = await Recognition.DetectText(cues, tools, work, ct).ConfigureAwait(false);
+                                    latestDecisions[input.Stream.Index] = (detected, languages, effects, cues.Count);
+                                    if (Recognition.IsTextEvidenceSettled(detected, languages) || input.Stream.IsForced)
+                                        AddEdit(input.Stream, detected, effects, languages);
+                                    else
+                                        unresolved.Add(input);
+                                }
+                                catch (Exception ex) when (IsScanError(ex))
+                                {
+                                    AddIssue(input.Stream, "scanFailed");
+                                    log.LogWarning(ex, "Subtitle recognition failed: {Title} track {Track}", title, input.Stream.Index);
+                                }
+                            }
+
+                            // 仅对未定论的非强制轨道渐进补抽偏移窗口，每补 1 窗立即重判，达标即早停不再读盘。
+                            if (unresolved.Count > 0)
+                            {
+                                var offsetWindows = Recognition.ProgressiveTextSampleWindows(duration, fileBytes);
+                                for (int w = 0; w < offsetWindows.Length && unresolved.Count > 0; w++)
+                                {
+                                    await ExtractSingleSampleWindowAsync(
+                                        group.Key, unresolved.ToArray(), offsetWindows[w], work, $"e{w}", rawSamples, ct).ConfigureAwait(false);
+
+                                    var stillUnresolved = new List<Input>();
+                                    foreach (var input in unresolved)
+                                    {
+                                        var (cues, effects) = ParseSampledText(input.Format, rawSamples.GetValueOrDefault(input.Stream.Index));
+                                        try
+                                        {
+                                            var (detected, languages) = await Recognition.DetectText(cues, tools, work, ct).ConfigureAwait(false);
+                                            latestDecisions[input.Stream.Index] = (detected, languages, effects, cues.Count);
+                                            if (Recognition.IsTextEvidenceSettled(detected, languages))
+                                                AddEdit(input.Stream, detected, effects, languages);
+                                            else
+                                                stillUnresolved.Add(input);
+                                        }
+                                        catch (Exception ex) when (IsScanError(ex))
+                                        {
+                                            AddIssue(input.Stream, "scanFailed");
+                                            log.LogWarning(ex, "Subtitle recognition failed: {Title} track {Track}", title, input.Stream.Index);
+                                        }
+                                    }
+                                    unresolved = stillUnresolved;
+                                }
+
+                                // 仍未定论时：仅当所有偏移窗口累加后依然 0 对白（典型 seek 失效容器）才回退全量；否则采用现有结论不白扫全盘。
+                                if (unresolved.Count > 0)
+                                {
+                                    int totalCues = unresolved.Sum(input => latestDecisions.GetValueOrDefault(input.Stream.Index).CueCount);
+                                    if (totalCues == 0)
+                                    {
+                                        log.LogDebug("Progressive text sampling yielded 0 cues for {Title} [{File}]; falling back to full extract for {Count} track(s)",
+                                            title, Path.GetFileName(group.Key), unresolved.Count);
+                                        pendingFullExtract.AddRange(unresolved);
+                                    }
+                                    else
+                                    {
+                                        foreach (var input in unresolved)
+                                        {
+                                            if (latestDecisions.TryGetValue(input.Stream.Index, out var final))
+                                                AddEdit(input.Stream, final.Detected, final.Effects, final.Languages);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    else
+                    {
+                        pendingFullExtract.AddRange(groupInputs);
+                    }
 
-                    if (!sampledOk)
+                    if (pendingFullExtract.Count > 0)
                     {
                         var args = new List<string> { "-nostdin", "-v", "error", "-i", group.Key };
-                        foreach (var input in groupInputs)
+                        foreach (var input in pendingFullExtract)
                         {
                             args.AddRange(["-map", input.Stream.IsExternal ? "0:s:0" : $"0:{input.Stream.Index}",
                                 "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, Output(work, input)]);
@@ -440,117 +474,84 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                         try { await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromHours(2)).ConfigureAwait(false); }
                         catch (Exception ex) when (IsScanError(ex))
                         {
-                            foreach (var input in groupInputs) AddIssue(input.Stream, "scanFailed");
+                            foreach (var input in pendingFullExtract) AddIssue(input.Stream, "scanFailed");
                             log.LogWarning(ex, "Subtitle extraction failed: {Title} [{File}]", title, Path.GetFileName(group.Key));
                             continue;
                         }
-                        foreach (var input in groupInputs)
+                        foreach (var input in pendingFullExtract)
                         {
+                            var stream = input.Stream;
                             try
                             {
                                 var extracted = Output(work, input);
-                                var parsed = input.Format switch
+                                var (cues, effects) = input.Format switch
                                 {
                                     "ass" => Recognition.Ass(await File.ReadAllLinesAsync(extracted, ct).ConfigureAwait(false)),
                                     _ => (Recognition.Srt(await File.ReadAllTextAsync(extracted, ct).ConfigureAwait(false)).ToList(), AssEffects.None),
                                 };
-                                extractedResults[input.Stream.Index] = parsed;
+                                var (detected, languages) = await Recognition.DetectText(cues, tools, work, ct).ConfigureAwait(false);
+                                AddEdit(stream, detected, effects, languages);
                             }
                             catch (Exception ex) when (IsScanError(ex))
                             {
-                                AddIssue(input.Stream, "scanFailed");
-                                log.LogWarning(ex, "Subtitle recognition failed: {Title} track {Track}", title, input.Stream.Index);
+                                AddIssue(stream, "scanFailed");
+                                log.LogWarning(ex, "Subtitle recognition failed: {Title} track {Track}", title, stream.Index);
                             }
-                        }
-                    }
-
-                    foreach (var input in groupInputs)
-                    {
-                        var stream = input.Stream;
-                        if (!extractedResults.TryGetValue(stream.Index, out var parsed)) continue;
-                        try
-                        {
-                            var (detected, languages) = await Recognition.DetectText(parsed.Cues, tools, work, ct).ConfigureAwait(false);
-                            AddEdit(stream, detected, parsed.Effects, languages);
-                        }
-                        catch (Exception ex) when (IsScanError(ex))
-                        {
-                            AddIssue(stream, "scanFailed");
-                            log.LogWarning(ex, "Subtitle recognition failed: {Title} track {Track}", title, stream.Index);
                         }
                     }
                 }
             }
             finally { Directory.Delete(work, recursive: true); }
         }
+
         var current = Streams(id);
         if (!SourceMatches(id, current, path, disc, fingerprint))
         {
-            await SaveRecord(recordPath, (record ?? new("", [])) with
-            {
-                TitleHistory = record?.TitleHistory ?? (titleHistory.Count == 0 ? null : titleHistory.Values.ToArray()),
-                SourceIssue = "sourceChanged"
-            }, ct).ConfigureAwait(false);
+            await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "sourceChanged" }, ct).ConfigureAwait(false);
             return;
         }
         var history = edits.Concat(cached.Where(edit => !edits.Any(active => active.Index == edit.Index && active.Codec == edit.Codec)
             && !issues.Any(issue => issue.Index == edit.Index && issue.Codec == edit.Codec && issue.Reason != "bitmapDisabled")))
             .OrderBy(edit => edit.Index).ToArray();
-        var changed = config.ApplyTitles ? PrepareWrite(path, edits, current, titleHistory) : 0;
-        if (dirty || changed != 0 || !issues.SequenceEqual(record?.Issues ?? []))
-            await SaveRecord(recordPath, new(fingerprint, history, titleHistory.Values.ToArray(), issues.ToArray()), ct).ConfigureAwait(false);
-        if (changed != 0) repository.SaveMediaStreams(id, current, ct);
+        if (dirty || !issues.SequenceEqual(record?.Issues ?? []))
+            await SaveRecord(recordPath, new(fingerprint, history, issues.ToArray()), ct).ConfigureAwait(false);
         if (episode is not null)
             for (int i = firstInspectedEdit; i < edits.Count; i++)
-                if (streamsMatch(edits[i], rows)) episode.Observe(edits[i]);
+                if (StreamsMatch(edits[i], rows)) episode.Observe(edits[i]);
 
-        if (dirty || changed != 0)
+        if (dirty)
         {
-            int suggestions = edits.Count(edit => !edit.BitmapInconclusive && (edit.Previous ?? edit.Original) != edit.Proposed && !edit.Conflict);
-            int conflicts = edits.Count(edit => edit.Conflict);
+            int detectedCount = edits.Count(edit => !edit.BitmapInconclusive && edit.Proposed is not null);
             var explanation = reasons?.Count > 0
                 ? string.Join(", ", reasons.Select(reason => $"{reason.Value} {reason.Key}"))
                 : selected.Count > 0 && reuse is not null && skipReuse is not null ? skipReuse : "—";
             int limited = edits.Count(edit => edit.Effect == AssEffects.Limited);
             int full = edits.Count(edit => edit.Effect == AssEffects.Full);
-            log.LogInformation("Subtitles: {Title} [{File}] – scanned {Scanned}, season reused {Reused}, cached {Cached}; suggestions {Suggestions}, conflicts {Conflicts}, applied {Applied}; limited ASS effects {Limited}, full effects {Full}. Scan reasons: {Reasons}",
-                title, Path.GetFileName(path), selected.Count, reused, cachedCount, suggestions, conflicts, changed, limited, full, explanation);
+            log.LogInformation("Subtitles (read-only): {Title} [{File}] – scanned {Scanned}, season reused {Reused}, cached {Cached}; identified {Detected}; limited ASS effects {Limited}, full effects {Full}. Scan reasons: {Reasons}",
+                title, Path.GetFileName(path), selected.Count, reused, cachedCount, detectedCount, limited, full, explanation);
         }
 
-        void AddEdit(MediaStream stream, Language detected, AssEffects effects, string languages, int bitmapVersion = 0,
-            bool bitmapScriptReviewAttempted = false)
+        void AddEdit(MediaStream stream, Language detected, AssEffects effects, string languages, int bitmapVersion = 0)
         {
-            var prior = Find(cached, stream);
-            var original = Original(stream, prior);
-            var proposed = TitleRules.Suggest(original, detected, effects, out var conflict, languages, stream.Language);
-            var previous = prior is not null && !Matches(prior, stream.Title)
-                ? prior.Previous : PreviousTitle(stream.Title, original, proposed);
-            edits.Add(new TrackEdit(stream.Index, stream.Codec, original, proposed, detected, effects, conflict,
-                Previous: previous, Languages: languages, BitmapVersion: bitmapVersion, BitmapScriptReviewAttempted: bitmapScriptReviewAttempted));
-            if (conflict || (previous ?? original) != proposed)
-                log.LogDebug("Subtitle track {Index}: {Title} [{File}, source {SourceId}] – {Original} → {Proposed} (conflict: {Conflict})",
-                    stream.Index, title, Path.GetFileName(path), id, previous ?? original, proposed, conflict);
+            var proposed = TitleRules.FormatTitle(detected, languages);
+            edits.Add(new TrackEdit(stream.Index, stream.Codec, proposed, detected, effects,
+                Languages: languages, BitmapVersion: bitmapVersion));
+            log.LogDebug("Subtitle track {Index}: {Title} [{File}, source {SourceId}] – {Original} → {Detected}",
+                stream.Index, title, Path.GetFileName(path), id, stream.Title, proposed ?? "(none)");
         }
 
         void AddIssue(MediaStream stream, string reason) => issues.Add(new(stream.Index, stream.Codec, reason));
 
-        TitleChange? Owned(MediaStream stream) =>
-            identities.TryGetValue(stream.Index, out var key) && titleHistory.TryGetValue(key, out var change)
-                ? change : null;
-
-        string? Original(MediaStream stream, TrackEdit? prior) =>
-            Owned(stream) is { } change ? change.Original : prior is null ? stream.Title : prior.Original;
-
-        static bool streamsMatch(TrackEdit edit, IReadOnlyList<MediaStream> streams)
+        static bool StreamsMatch(TrackEdit edit, IReadOnlyList<MediaStream> streams)
             => streams.Any(stream => stream.Type == MediaStreamType.Subtitle && !stream.IsExternal
-                && stream.Index == edit.Index && stream.Codec == edit.Codec && Matches(edit, stream.Title));
+                && stream.Index == edit.Index && stream.Codec == edit.Codec);
     }
 
     private static bool CacheMatches(ScanRecord record, string fingerprint, Input[] inputs, string path, bool iso)
         => record.Fingerprint == fingerprint || (!iso &&
             record.Fingerprint == Fingerprint(path, inputs.Where(input => !IsBitmap(input) || input.Format == "sup").ToArray()));
 
-    private static string? BitmapRefreshReason(Input input, TrackEdit? saved, bool mkv, bool bitmapReviewAvailable, bool iso = false)
+    private static string? BitmapRefreshReason(Input input, TrackEdit? saved, bool mkv)
     {
         if (!IsBitmap(input) || saved is null) return null;
         // 升级至 PP-OCRv5 后，之前未得出结论或仅标“中文”未分清简繁的位图轨道会自动重扫一次。
@@ -560,28 +561,16 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         return CurrentBitmapResult(saved, mkv && !input.Stream.IsExternal) ? null : "bitmap evidence version changed";
     }
 
-    private static TrackEdit? DirectCachedEdit(TrackEdit? saved, MediaStream stream)
+    private static TrackEdit? DirectCachedEdit(TrackEdit? saved)
     {
-        if (saved is not { Reused: false, Effect: { } effect, Languages: { } languages }) return null;
-        // An inconclusive bitmap sample leaves the title alone, as does a title manually edited since the scan.
-        if (saved.BitmapInconclusive || !Matches(saved, stream.Title)) return saved;
-        var proposed = TitleRules.Suggest(saved.Original, saved.Language, effect, out var conflict, languages, stream.Language);
-        var previous = PreviousTitle(stream.Title, saved.Original, proposed);
-        return proposed == saved.Proposed && conflict == saved.Conflict && previous == saved.Previous
-            ? saved : saved with { Proposed = proposed, Conflict = conflict, Previous = previous };
+        if (saved is not { Reused: false, Effect: not null, Languages: { } languages }) return null;
+        if (saved.BitmapInconclusive) return saved;
+        var proposed = TitleRules.FormatTitle(saved.Language, languages);
+        return proposed == saved.Proposed ? saved : saved with { Proposed = proposed };
     }
 
     private static TrackEdit? Find(TrackEdit[] cached, MediaStream stream)
         => Array.Find(cached, edit => edit.Index == stream.Index && edit.Codec == stream.Codec);
-
-    private static bool Matches(TrackEdit edit, string? title)
-        => title == edit.Original || title == edit.Proposed || (edit.Previous is not null && title == edit.Previous);
-
-    internal static TrackEdit? Prior(TrackEdit[] cached, MediaStream stream)
-        => Find(cached, stream) is { } edit && Matches(edit, stream.Title) ? edit : null;
-
-    internal static string? PreviousTitle(string? current, string? original, string? proposed)
-        => current != original && current != proposed ? current : null;
 
     private static async Task<ScanRecord?> ReadRecord(string path, CancellationToken ct)
     {
@@ -600,78 +589,6 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         File.Move(temporary, path, overwrite: true);
     }
 
-    // External streams can be renumbered when a sidecar is added. Require a unique file/track match instead.
-    private static TrackIdentity? Identify(string path, MediaStream stream, Dictionary<string, long?> lengths)
-    {
-        var filePath = stream.IsExternal ? ExternalPath(stream) : path;
-        if (filePath is null || stream.Codec is not { Length: > 0 } codec || stream.Index < 0) return null;
-        if (!lengths.TryGetValue(filePath, out var size))
-        {
-            var file = new FileInfo(filePath);
-            lengths.Add(filePath, size = file.Exists ? file.Length : null);
-        }
-        return size is { } bytes ? new(filePath, bytes, stream.IsExternal ? -1 : stream.Index,
-            codec.ToLowerInvariant(), stream.IsExternal, stream.Language, stream.TimeBase,
-            stream.IsDefault, stream.IsForced, stream.IsHearingImpaired == true) : null;
-    }
-
-    internal static bool OwnsTitle(TitleChange change, string? title) =>
-        title != change.Original && (title == change.Applied || (change.HasPending && title == change.Pending));
-
-    internal static Dictionary<int, TrackIdentity> UniqueIdentities(string path, IEnumerable<MediaStream> streams)
-    {
-        Dictionary<string, long?> lengths = new(StringComparer.Ordinal);
-        return streams.Where(stream => stream.Type == MediaStreamType.Subtitle)
-            .Select(stream => (stream.Index, Key: Identify(path, stream, lengths)))
-            .Where(entry => entry.Key is not null).GroupBy(entry => entry.Key!)
-            .Where(group => group.Count() == 1).Select(group => group.Single())
-            .GroupBy(entry => entry.Index).Where(group => group.Count() == 1)
-            .ToDictionary(group => group.Key, group => group.Single().Key!);
-    }
-
-    private static int PrepareWrite(string path, IReadOnlyList<TrackEdit> edits, IReadOnlyList<MediaStream> current,
-        Dictionary<TrackIdentity, TitleChange> history)
-    {
-        if (edits.Count == 0) return 0;
-        var keys = UniqueIdentities(path, current);
-        int changed = 0;
-        foreach (var edit in edits)
-        {
-            if (edit.Effect is null || edit.BitmapInconclusive || (edit.Conflict && edit.Original != edit.Proposed)
-                || !keys.TryGetValue(edit.Index, out var key)) continue;
-            var track = current.FirstOrDefault(stream => stream.Index == edit.Index && stream.Type == MediaStreamType.Subtitle
-                && stream.Codec == edit.Codec);
-            if (track is null || track.Title == edit.Proposed) continue;
-            var known = history.GetValueOrDefault(key);
-            if (known is not null && known.Original != edit.Original) continue;
-            if (track.Title != edit.Original && (known is null || !OwnsTitle(known, track.Title))) continue;
-            // Persist the transition before touching Jellyfin. After an interruption either title can still be recovered.
-            history[key] = new(key, edit.Original, track.Title, edit.Proposed, HasPending: true);
-            track.Title = edit.Proposed;
-            changed++;
-        }
-        return changed;
-    }
-
-    private void Restore(Guid id, string title, string path, Dictionary<TrackIdentity, TitleChange> history, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        if (history.Count == 0 || library.GetItemById(id)?.Path != path) return;
-        var current = Streams(id);
-        var keys = UniqueIdentities(path, current);
-        int changed = 0;
-        foreach (var stream in current)
-        {
-            if (stream.Type != MediaStreamType.Subtitle || !keys.TryGetValue(stream.Index, out var key)
-                || !history.TryGetValue(key, out var change) || !OwnsTitle(change, stream.Title)) continue;
-            stream.Title = change.Original;
-            changed++;
-        }
-        if (changed == 0) return;
-        repository.SaveMediaStreams(id, current, ct);
-        log.LogInformation("Subtitles restored: {Title} [{File}] – {TrackCount} tracks", title, Path.GetFileName(path), changed);
-    }
-
     private static Input[] Inputs(IReadOnlyList<MediaStream> streams, string path, bool iso) => streams
         .Where(stream => stream.Type == MediaStreamType.Subtitle && stream.Index >= 0 && (!iso || !stream.IsExternal))
         .Select(stream => (Stream: stream, Path: stream.IsExternal ? ExternalPath(stream) : path, Format: SubtitleFormat(stream.Codec)))
@@ -680,9 +597,13 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
 
     internal static string? SubtitleFormat(string? codec) => codec?.ToLowerInvariant() switch
     {
-        "ass" or "ssa" => "ass", "pgssub" or "hdmv_pgs_subtitle" or "pgs" => "sup",
-        "dvdsub" or "dvd_subtitle" or "vobsub" => "dvd", "dvbsub" or "dvb_subtitle" => "dvb", "xsub" => "xsub",
-        "subrip" or "srt" or "webvtt" or "mov_text" or "text" => "srt", _ => null,
+        "ass" or "ssa" => "ass",
+        "pgssub" or "hdmv_pgs_subtitle" or "pgs" => "sup",
+        "dvdsub" or "dvd_subtitle" or "vobsub" => "dvd",
+        "dvbsub" or "dvb_subtitle" => "dvb",
+        "xsub" => "xsub",
+        "subrip" or "srt" or "webvtt" or "mov_text" or "text" => "srt",
+        _ => null,
     };
 
     private static string? ExternalPath(MediaStream stream)
@@ -714,74 +635,74 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
     }
 
-    private async Task<bool> TryExtractSampledTextAsync(
+    private async Task<(bool Ok, int CuesAdded)> ExtractSingleSampleWindowAsync(
         string mediaPath,
         Input[] inputs,
-        (double StartSeconds, double DurationSeconds)[] windows,
+        (double StartSeconds, double DurationSeconds) window,
         string work,
-        Dictionary<int, (List<string> Cues, AssEffects Effects)> results,
+        string tag,
+        Dictionary<int, List<string>> rawSamples,
         CancellationToken ct)
     {
-        for (int w = 0; w < windows.Length; w++)
+        var args = new List<string>
         {
-            var (start, length) = windows[w];
-            var args = new List<string>
-            {
-                "-nostdin", "-v", "error", "-copyts",
-                "-ss", start.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "-t", length.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "-i", mediaPath,
-            };
-            foreach (var input in inputs)
-            {
-                args.AddRange(["-map", $"0:{input.Stream.Index}",
-                    "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, SampleOutput(work, w, input)]);
-            }
-            try
-            {
-                await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromMinutes(3)).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (IsScanError(ex))
-            {
-                return false;
-            }
-        }
-
+            "-nostdin", "-v", "error", "-copyts",
+            "-ss", window.StartSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-t", window.DurationSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-i", mediaPath,
+        };
         foreach (var input in inputs)
         {
+            args.AddRange(["-map", $"0:{input.Stream.Index}",
+                "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, SampleOutput(work, tag, input)]);
+        }
+        try
+        {
+            await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromMinutes(3)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsScanError(ex))
+        {
+            return (false, 0);
+        }
+
+        int cuesAdded = 0;
+        foreach (var input in inputs)
+        {
+            var file = SampleOutput(work, tag, input);
+            if (!File.Exists(file)) continue;
             try
             {
+                if (!rawSamples.TryGetValue(input.Stream.Index, out var bucket))
+                    rawSamples[input.Stream.Index] = bucket = [];
                 if (input.Format == "ass")
                 {
-                    var allLines = new List<string>();
-                    for (int w = 0; w < windows.Length; w++)
-                    {
-                        var file = SampleOutput(work, w, input);
-                        if (File.Exists(file))
-                            allLines.AddRange(await File.ReadAllLinesAsync(file, ct).ConfigureAwait(false));
-                    }
-                    results[input.Stream.Index] = Recognition.Ass(allLines);
+                    var lines = await File.ReadAllLinesAsync(file, ct).ConfigureAwait(false);
+                    bucket.AddRange(lines);
+                    cuesAdded += lines.Count(line => line.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase));
                 }
                 else
                 {
-                    var allCues = new List<string>();
-                    for (int w = 0; w < windows.Length; w++)
-                    {
-                        var file = SampleOutput(work, w, input);
-                        if (File.Exists(file))
-                            allCues.AddRange(Recognition.Srt(await File.ReadAllTextAsync(file, ct).ConfigureAwait(false)));
-                    }
-                    results[input.Stream.Index] = (allCues, AssEffects.None);
+                    var text = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
+                    bucket.Add(text);
+                    cuesAdded += Recognition.Srt(text).Count();
                 }
             }
-            catch (Exception ex) when (IsScanError(ex))
-            {
-                return false;
-            }
+            catch (Exception ex) when (IsScanError(ex)) { }
         }
-        return true;
+        return (true, cuesAdded);
+    }
+
+    private static (List<string> Cues, AssEffects Effects) ParseSampledText(string format, List<string>? chunks)
+    {
+        if (chunks is null || chunks.Count == 0) return ([], AssEffects.None);
+        if (format == "ass") return Recognition.Ass(chunks);
+        var cues = new List<string>();
+        foreach (var chunk in chunks)
+            cues.AddRange(Recognition.Srt(chunk));
+        return (cues, AssEffects.None);
     }
 
     private static string Output(string work, Input input) => Path.Combine(work, $"{input.Stream.Index}.{input.Format}");
-    private static string SampleOutput(string work, int window, Input input) => Path.Combine(work, $"w{window}_{input.Stream.Index}.{input.Format}");
+    private static string SampleOutput(string work, string tag, Input input)
+        => Path.Combine(work, $"{tag}_{input.Stream.Index}.{input.Format}");
 }

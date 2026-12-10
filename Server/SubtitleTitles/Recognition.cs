@@ -15,29 +15,66 @@ internal static partial class Recognition
     private const double MinimumBitmapOutsidePeak = .55;
     private const long TextSampleThresholdBytes = 1L * 1024 * 1024 * 1024;
     private const double TextSampleMinimumDurationSeconds = 25 * 60;
-    private const double TextSampleWindowSeconds = 120;
-    private static readonly double[] TextSamplePositions = [0.12, 0.32, 0.52, 0.72, 0.88];
+    private const double TextSampleWindowSeconds = 90;
+    private static readonly double[] PrimarySamplePositions = [0.12, 0.32, 0.52, 0.72, 0.88];
+    // 渐进补抽顺序：优先补前中后空档，每抽完一窗立即重判并早停。
+    private static readonly double[] ProgressiveOffsetPositions = [0.22, 0.62, 0.42, 0.82];
 
     /// <summary>
-    /// 对大于 1 GiB 且时长 >= 25 分钟的内封视频计算前中后 5 个跳读时间窗口，避免全片顺序读盘。
+    /// 首轮跳读抽样窗口（5 × 90 秒，覆盖前中后三段，大文件仅读约 6% 字节）。
     /// </summary>
     internal static (double StartSeconds, double DurationSeconds)[] TextSampleWindows(double durationSeconds, long fileBytes)
+        => BuildSampleWindows(durationSeconds, fileBytes, PrimarySamplePositions, TextSampleWindowSeconds);
+
+    /// <summary>
+    /// 渐进式偏移补抽窗口序列（单窗 90 秒，配合逐窗重判早停）。
+    /// </summary>
+    internal static (double StartSeconds, double DurationSeconds)[] ProgressiveTextSampleWindows(double durationSeconds, long fileBytes)
+        => BuildSampleWindows(durationSeconds, fileBytes, ProgressiveOffsetPositions, TextSampleWindowSeconds);
+
+    /// <summary>
+    /// 当单个首轮窗口失败或踩空（如片头、静音打斗或片尾字幕表）时，向片内小幅偏移 ±5% 生成重试窗口。
+    /// </summary>
+    internal static (double StartSeconds, double DurationSeconds)? ShiftedRetryWindow(double durationSeconds, double failedStartSeconds)
+    {
+        if (durationSeconds < TextSampleMinimumDurationSeconds) return null;
+        double shift = Math.Max(TextSampleWindowSeconds, Math.Floor(durationSeconds * 0.05));
+        // 前半段踩空向后偏移避开片头，后半段踩空向前偏移避开片尾滚动字幕表。
+        double nextStart = failedStartSeconds >= durationSeconds * 0.5
+            ? Math.Max(0, failedStartSeconds - shift)
+            : Math.Min(durationSeconds - 10, failedStartSeconds + shift);
+        if (Math.Abs(nextStart - failedStartSeconds) < 10) return null;
+        double remaining = durationSeconds - nextStart;
+        if (remaining < 10) return null;
+        return (nextStart, Math.Min(TextSampleWindowSeconds, remaining));
+    }
+
+    private static (double StartSeconds, double DurationSeconds)[] BuildSampleWindows(
+        double durationSeconds, long fileBytes, double[] positions, double windowSeconds)
     {
         if (fileBytes < TextSampleThresholdBytes || durationSeconds < TextSampleMinimumDurationSeconds)
             return [];
-        var windows = new List<(double Start, double Duration)>(TextSamplePositions.Length);
-        double previousEnd = 0;
-        foreach (double fraction in TextSamplePositions)
+        var windows = new List<(double Start, double Duration)>(positions.Length);
+        foreach (double fraction in positions)
         {
             double start = Math.Floor(durationSeconds * fraction);
-            if (start < previousEnd) start = previousEnd;
             double remaining = durationSeconds - start;
-            if (remaining < 10) break;
-            double length = Math.Min(TextSampleWindowSeconds, remaining);
-            windows.Add((start, length));
-            previousEnd = start + length;
+            if (remaining < 10) continue;
+            windows.Add((start, Math.Min(windowSeconds, remaining)));
         }
         return windows.Count >= 3 ? windows.ToArray() : [];
+    }
+
+    /// <summary>
+    /// 判断抽样识别结果是否已足够确定（语言明确，且含中文时已区分简繁）。
+    /// </summary>
+    internal static bool IsTextEvidenceSettled(Language chinese, string languages)
+    {
+        if (string.IsNullOrEmpty(languages)) return false;
+        bool hasChinese = false;
+        foreach (var range in languages.AsSpan().Split(','))
+            if (languages.AsSpan()[range].SequenceEqual("zh")) { hasChinese = true; break; }
+        return !hasChinese || chinese is Language.Simplified or Language.Traditional;
     }
 
     private sealed class BitmapRegion

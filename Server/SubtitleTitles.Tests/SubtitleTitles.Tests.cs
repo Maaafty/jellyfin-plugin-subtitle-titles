@@ -6,38 +6,23 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles.Tests;
 public sealed class SubtitleRulesTests
 {
     [Fact]
-    public void TitleRulesReplacesGenericLanguageAndPreservesFansubGroup()
+    public void TitleRulesFormatsCleanLanguageNamesFromDetectionOnly()
     {
-        var proposed = TitleRules.Suggest("[字幕组] 校对版", Language.SimplifiedEnglish, AssEffects.None, out var conflict, "zh,en");
-        Assert.False(conflict);
-        Assert.Equal("简英双语 · [字幕组] 校对版", proposed);
-
-        var withFullFx = TitleRules.Suggest("简体中文 [澄空学园]", Language.Simplified, AssEffects.Full, out var fxConflict, "zh,ja");
-        Assert.False(fxConflict);
-        Assert.Equal("简日双语 · 特效 · [澄空学园]", withFullFx);
-    }
-
-    [Fact]
-    public void TitleRulesSupportsSimplifiedTraditionalEnglishAndJapaneseBilingualPairs()
-    {
-        Assert.Equal("简英双语", TitleRules.Suggest("中文", Language.Simplified, AssEffects.None, out var c1, "zh,en"));
-        Assert.False(c1);
-        Assert.Equal("繁英双语", TitleRules.Suggest("中文", Language.Traditional, AssEffects.None, out var c2, "zh,en"));
-        Assert.False(c2);
-        Assert.Equal("简日双语", TitleRules.Suggest("中文", Language.Simplified, AssEffects.None, out var c3, "zh,ja"));
-        Assert.False(c3);
-        Assert.Equal("繁日双语", TitleRules.Suggest("中文", Language.Traditional, AssEffects.None, out var c4, "zh,ja"));
-        Assert.False(c4);
-        Assert.Equal("日语", TitleRules.Suggest("", Language.Unknown, AssEffects.None, out var c5, "ja"));
-        Assert.False(c5);
-    }
-
-    [Fact]
-    public void TitleRulesDetectsScriptConflictWithoutOverwritingOriginal()
-    {
-        var proposed = TitleRules.Suggest("繁体中文 [字幕组]", Language.Simplified, AssEffects.None, out var conflict, "zh");
-        Assert.True(conflict);
-        Assert.Equal("繁体中文 [字幕组]", proposed);
+        Assert.Null(TitleRules.FormatTitle(Language.Unknown, ""));
+        Assert.Equal("简体中文", TitleRules.FormatTitle(Language.Simplified, "zh"));
+        Assert.Equal("繁体中文", TitleRules.FormatTitle(Language.Traditional, "zh"));
+        Assert.Equal("中文", TitleRules.FormatTitle(Language.Chinese, "zh"));
+        Assert.Equal("简英双语", TitleRules.FormatTitle(Language.Simplified, "zh,en"));
+        Assert.Equal("繁英双语", TitleRules.FormatTitle(Language.Traditional, "zh,en"));
+        Assert.Equal("简日双语", TitleRules.FormatTitle(Language.Simplified, "zh,ja"));
+        Assert.Equal("繁日双语", TitleRules.FormatTitle(Language.Traditional, "zh,ja"));
+        Assert.Equal("中英双语", TitleRules.FormatTitle(Language.Chinese, "zh,en"));
+        Assert.Equal("中日双语", TitleRules.FormatTitle(Language.Chinese, "zh,ja"));
+        Assert.Equal("英语", TitleRules.FormatTitle(Language.Unknown, "en"));
+        Assert.Equal("日语", TitleRules.FormatTitle(Language.Unknown, "ja"));
+        Assert.Equal("简体中文 / 英语 / 日语", TitleRules.FormatTitle(Language.Simplified, "ja,zh,en"));
+        // 兼容历史缓存仅有旧枚举、无 Languages 字段的记录。
+        Assert.Equal("简英双语", TitleRules.FormatTitle(Language.SimplifiedEnglish, null));
     }
 
     [Fact]
@@ -76,15 +61,41 @@ public sealed class SubtitleRulesTests
         Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: gib - 1));
         Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 1400, fileBytes: 10 * gib));
 
-        var windows = Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: 40 * gib);
-        Assert.Equal(5, windows.Length);
-        Assert.All(windows, w => Assert.Equal(120, w.DurationSeconds));
-        // 确认前中后三段均有覆盖且互不重叠
-        Assert.True(windows[0].StartSeconds < 1200);
-        Assert.True(windows[2].StartSeconds > 3000 && windows[2].StartSeconds < 4200);
-        Assert.True(windows[4].StartSeconds > 6000);
-        for (int i = 1; i < windows.Length; i++)
-            Assert.True(windows[i].StartSeconds >= windows[i - 1].StartSeconds + windows[i - 1].DurationSeconds);
+        var primary = Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: 40 * gib);
+        Assert.Equal(5, primary.Length);
+        Assert.All(primary, w => Assert.Equal(90, w.DurationSeconds));
+        Assert.True(primary[0].StartSeconds < 1200);
+        Assert.True(primary[2].StartSeconds > 3000 && primary[2].StartSeconds < 4200);
+        Assert.True(primary[4].StartSeconds > 6000);
+        for (int i = 1; i < primary.Length; i++)
+            Assert.True(primary[i].StartSeconds >= primary[i - 1].StartSeconds + primary[i - 1].DurationSeconds);
+
+        var progressive = Recognition.ProgressiveTextSampleWindows(durationSeconds: 7200, fileBytes: 40 * gib);
+        Assert.Equal(4, progressive.Length);
+        Assert.All(progressive, w => Assert.Equal(90, w.DurationSeconds));
+        Assert.True(progressive[0].StartSeconds > primary[0].StartSeconds + primary[0].DurationSeconds);
+        Assert.True(progressive[0].StartSeconds < primary[1].StartSeconds);
+
+        // 前半段踩空向后偏移，后半段踩空向前偏移避开片尾字幕表
+        var earlyRetry = Assert.IsType<(double StartSeconds, double DurationSeconds)>(
+            Recognition.ShiftedRetryWindow(durationSeconds: 7200, failedStartSeconds: primary[0].StartSeconds));
+        Assert.True(earlyRetry.StartSeconds > primary[0].StartSeconds);
+
+        var lateRetry = Assert.IsType<(double StartSeconds, double DurationSeconds)>(
+            Recognition.ShiftedRetryWindow(durationSeconds: 7200, failedStartSeconds: primary[4].StartSeconds));
+        Assert.True(lateRetry.StartSeconds < primary[4].StartSeconds);
+    }
+
+    [Fact]
+    public void TextEvidenceSettledRequiresResolvedChineseScriptWhenChinesePresent()
+    {
+        Assert.False(Recognition.IsTextEvidenceSettled(Language.Unknown, ""));
+        Assert.True(Recognition.IsTextEvidenceSettled(Language.Unknown, "en"));
+        Assert.True(Recognition.IsTextEvidenceSettled(Language.Unknown, "en,ja"));
+        Assert.False(Recognition.IsTextEvidenceSettled(Language.Chinese, "zh"));
+        Assert.False(Recognition.IsTextEvidenceSettled(Language.Chinese, "zh,en"));
+        Assert.True(Recognition.IsTextEvidenceSettled(Language.Simplified, "zh,en"));
+        Assert.True(Recognition.IsTextEvidenceSettled(Language.Traditional, "zh,ja"));
     }
 
     [Fact]

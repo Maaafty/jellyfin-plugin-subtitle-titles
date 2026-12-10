@@ -14,7 +14,7 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     public override Guid Id => new("ee4b9a4b-740c-49f4-b4ea-72fd212fc51e");
     public override string Name => DisplayName;
-    public override string Description => "The Jellyfin companion plugin for mReel: identify subtitles and Blu-ray Dolby Vision without modifying media files.";
+    public override string Description => "Read-only Jellyfin companion plugin for mReel: identify subtitle languages, ASS effects, and Blu-ray Dolby Vision without modifying media files or Jellyfin metadata.";
 
     internal BundledTools Tools => new(Path.GetDirectoryName(AssemblyFilePath)!);
 
@@ -25,8 +25,6 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 public sealed class PluginConfiguration : BasePluginConfiguration
 {
     public Guid[] LibraryIds { get; set; } = [];
-    public bool ApplyTitles { get; set; }
-    public bool RestoreTitles { get; set; }
     public bool EnableBitmapOcr { get; set; }
     public bool ReuseSeasonSubtitles { get; set; }
     public bool AutoScanOnLibraryChange { get; set; }

@@ -28,9 +28,8 @@ public sealed class PreviewController(
         bool HasSubtitleResult, Guid? DiscItemId = null);
     public sealed record Poster(Guid Id, string Name, int? Year, Guid? ImageId, bool IsSeries, Source[] Sources);
     public sealed record Catalog(bool TextAvailable, bool BitmapAvailable, Poster[] Posters);
-    public sealed record Subtitle(int Index, string Codec, string? Original, string? Suggested, string? Previous,
-        string Status, bool Reused, string? Effects, string? DeclaredLanguage, string? DetectedLanguage,
-        string? Current, string? Reason);
+    public sealed record Subtitle(int Index, string Codec, string? Current, string? DetectedTitle,
+        string Status, bool Reused, string? Effects, string? Reason);
 
     [HttpGet]
     public Catalog Get(CancellationToken ct)
@@ -110,11 +109,9 @@ public sealed class PreviewController(
         var record = await JsonSerializer.DeserializeAsync<ScanTask.ScanRecord>(opened, cancellationToken: ct).ConfigureAwait(false);
         if (record is null) return NotFound();
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
-        var identities = record.TitleHistory is { Length: > 0 } && item.Path is { } sourcePath
-            ? ScanTask.UniqueIdentities(sourcePath, streams) : null;
         return streams.Where(stream => stream.Type == MediaStreamType.Subtitle)
             .OrderBy(stream => stream.Index)
-            .Select(stream => DescribeTrack(record, identities?.GetValueOrDefault(stream.Index), stream)).ToArray();
+            .Select(stream => DescribeTrack(record, stream)).ToArray();
     }
 
     [HttpGet("{itemId:guid}/{sourceId:guid}/Disc")]
@@ -130,25 +127,23 @@ public sealed class PreviewController(
     }
 
     [HttpPost("{sourceId:guid}/Scan")]
-    public async Task<ActionResult<Subtitle[]>> ScanSource(Guid sourceId, [FromQuery] string mode = "preview", CancellationToken ct = default)
+    public async Task<ActionResult<Subtitle[]>> ScanSource(Guid sourceId, CancellationToken ct = default)
     {
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var selected = plugin.Configuration.LibraryIds.ToHashSet();
         if (selected.Count == 0 || library.GetItemById(sourceId) is not { } item
             || !item.GetAncestorIds().Any(selected.Contains)) return NotFound();
         var baseConfig = plugin.Configuration;
-        var overrideConfig = new PluginConfiguration
+        var singleConfig = new PluginConfiguration
         {
             LibraryIds = baseConfig.LibraryIds,
             EnableBitmapOcr = baseConfig.EnableBitmapOcr,
             ReuseSeasonSubtitles = false,
-            ApplyTitles = string.Equals(mode, "apply", StringComparison.OrdinalIgnoreCase),
-            RestoreTitles = string.Equals(mode, "restore", StringComparison.OrdinalIgnoreCase),
             AutoScanOnLibraryChange = baseConfig.AutoScanOnLibraryChange,
             AutoScanDelaySeconds = baseConfig.AutoScanDelaySeconds,
         };
         var task = new ScanTask(library, encoder, repository, paths, loggerFactory.CreateLogger<ScanTask>());
-        bool ok = await task.ScanSingleSourceAsync(item, sourceId, overrideConfig, ct).ConfigureAwait(false);
+        bool ok = await task.ScanSingleSourceAsync(item, sourceId, singleConfig, ct).ConfigureAwait(false);
         if (!ok) return NotFound();
         var refreshed = await GetTracks(sourceId, ct).ConfigureAwait(false);
         return refreshed.Result is NotFoundResult ? Array.Empty<Subtitle>() : refreshed;
@@ -172,7 +167,7 @@ public sealed class PreviewController(
         return await store.Describe(path, sourceId, ct).ConfigureAwait(false);
     }
 
-    internal static Subtitle DescribeTrack(ScanTask.ScanRecord record, ScanTask.TrackIdentity? identity, MediaStream stream)
+    internal static Subtitle DescribeTrack(ScanTask.ScanRecord record, MediaStream stream)
     {
         var codec = stream.Codec ?? "";
         var current = stream.Title;
@@ -183,33 +178,19 @@ public sealed class PreviewController(
         if (reason is not null)
         {
             var issueStatus = reason is "bitmapDisabled" or "missingDuration" or "unsupported" ? "skipped" : "failed";
-            return NoEvidence(issueStatus, reason);
+            return new Subtitle(stream.Index, codec, current, null, issueStatus, false, DescribeEffects(codec, null), reason);
         }
 
-        var history = identity is not null && record.TitleHistory is { } changes
-            ? Array.Find(changes, change => change.Track == identity) : null;
-        bool owned = history is not null && ScanTask.OwnsTitle(history, current);
         var track = Array.Find(record.Tracks, edit => edit.Index == stream.Index && edit.Codec == stream.Codec);
-        if (track is null) return NoEvidence("notScanned", null, owned ? history!.Original : null);
+        if (track is null)
+            return new Subtitle(stream.Index, codec, current, null, "notScanned", false, DescribeEffects(codec, null), null);
 
-        var original = history is null ? track.Original : history.Original;
-        // Modern records never infer ownership from the evidence's proposed or previous title.
-        bool legacyMatch = record.TitleHistory is null
-            && (current == track.Proposed || (track.Previous is not null && current == track.Previous));
-        bool manual = current != original && !owned && !legacyMatch;
         bool insufficient = track.Effect is null || track.BitmapInconclusive;
-        var status = manual ? "manual"
-            : insufficient ? "insufficient"
-            : track.Conflict ? "conflict"
-            : current != track.Proposed ? "changed"
-            : current != original ? "applied"
-            : "unchanged";
-        var (declared, detected) = TitleRules.DescribeEvidence(original, track.Language, track.Languages ?? "");
-        return new Subtitle(stream.Index, codec, original, manual || insufficient ? null : track.Proposed, track.Previous,
-            status, track.Reused, DescribeEffects(codec, track.Effect), declared, detected, current, null);
-
-        Subtitle NoEvidence(string rowStatus, string? rowReason, string? rowOriginal = null) => new(stream.Index, codec, rowOriginal, null, null, rowStatus,
-            false, DescribeEffects(codec, null), null, null, current, rowReason);
+        // 统一按识别出的语种实时生成干净语言名，确保历史缓存升级后也能立即返回纯语言标题。
+        var detectedTitle = insufficient ? null : TitleRules.FormatTitle(track.Language, track.Languages);
+        bool hasAnyResult = detectedTitle is not null || track.Effect == AssEffects.Full;
+        var status = insufficient || !hasAnyResult ? "insufficient" : "detected";
+        return new Subtitle(stream.Index, codec, current, detectedTitle, status, track.Reused, DescribeEffects(codec, track.Effect), null);
     }
 
     internal static string? DescribeEffects(string? codec, AssEffects? effect) => ScanTask.SubtitleFormat(codec) switch

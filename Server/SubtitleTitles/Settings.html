@@ -5,7 +5,7 @@
 <div data-role="page" class="page type-interior pluginConfigurationPage maftySubtitleTitlesPage" data-require="emby-button,emby-checkbox,emby-input,emby-select">
   <div data-role="content"><div class="content-primary">
     <h2 class="sectionTitle" data-copy="name">mReel Media Inspector</h2>
-    <p class="fieldDescription" data-copy="intro">Browse subtitle and Blu-ray results (ISO or BDMV) by poster. Scanning never changes media files.</p>
+    <p class="fieldDescription" data-copy="intro">Browse read-only subtitle and Blu-ray results (ISO or BDMV) by poster. Scanning never modifies media files or Jellyfin metadata.</p>
     <details class="maftySettings">
       <summary data-copy="settings">Scan settings</summary>
     <form>
@@ -25,17 +25,8 @@
       <p class="fieldDescription" data-copy="reuseHelp"></p>
       <label class="checkboxContainer"><input is="emby-checkbox" type="checkbox" class="maftyAutoScan"><span data-copy="autoScan">Automatically scan new or updated library items</span></label>
       <p class="fieldDescription" data-copy="autoScanHelp"></p>
-      <div class="selectContainer">
-        <label class="selectLabel" for="maftyMode" data-copy="mode">What the task should do</label>
-        <select id="maftyMode" class="emby-select emby-select-withcolor maftyMode" is="emby-select">
-          <option value="preview" data-copy="preview">Preview only (no title changes)</option>
-          <option value="apply" data-copy="apply">Apply suggested titles</option>
-          <option value="restore" data-copy="restore">Restore original titles</option>
-        </select>
-        <div class="selectArrowContainer"><span class="selectArrow material-icons keyboard_arrow_down" aria-hidden="true"></span></div>
-      </div>
       <button is="emby-button" type="submit" class="emby-button raised button-submit block maftySave"><span data-copy="save">Save</span></button>
-      <button is="emby-button" type="button" class="emby-button raised block maftyRun"><span data-copy="run">Run subtitle task</span></button>
+      <button is="emby-button" type="button" class="emby-button raised block maftyRun"><span data-copy="run">Run subtitle scan</span></button>
       <button is="emby-button" type="button" class="emby-button raised block maftyDiscRun"><span data-copy="discRun">Inspect Blu-ray editions</span></button>
       <p class="fieldDescription" data-copy="discHelp">Run the disc task to check playlists for Dolby Vision. After it finishes, refresh results and select a Blu-ray ISO or BDMV source below.</p>
       <p class="maftyStatus" role="status"></p>
@@ -73,8 +64,6 @@
           <p class="maftyPreviewFile"></p>
           <div class="maftySourceActions" hidden>
             <button is="emby-button" type="button" class="emby-button raised maftySourceScan"><span data-copy="scanThis">Scan subtitles</span></button>
-            <button is="emby-button" type="button" class="emby-button raised maftySourceApply"><span data-copy="applyThis">Apply titles</span></button>
-            <button is="emby-button" type="button" class="emby-button raised maftySourceRestore"><span data-copy="restoreThis">Restore titles</span></button>
             <button is="emby-button" type="button" class="emby-button raised maftySourceDiscScan" hidden><span data-copy="scanDiscThis">Scan Blu-ray</span></button>
           </div>
           <p class="maftyActionStatus" role="status"></p>
@@ -143,29 +132,23 @@
   (() => {
     const copy = {
       name: ['mReel Media Inspector', 'mReel 媒体识别'],
-      intro: ['Browse subtitle and Blu-ray results (ISO or BDMV) by poster. Scanning never changes media files.', '按海报查看字幕和蓝光（ISO 或 BDMV）的识别结果。扫描和改名都不会修改媒体文件。'],
+      intro: ['Browse read-only subtitle and Blu-ray results (ISO or BDMV) by poster. Scanning never modifies media files or Jellyfin metadata; toggle identified titles in mReel Settings.', '按海报查看纯只读字幕和蓝光（ISO 或 BDMV）识别结果。扫描永不修改媒体文件或 Jellyfin 数据库，可在 mReel 设置中切换是否显示识别标题。'],
       libraries: ['Media libraries', '媒体库'],
       bitmap: ['Sample bitmap subtitles (PGS, VobSub, DVB, XSUB)', '抽样识别图片字幕（PGS、VobSub、DVB、XSUB）'],
-      bitmapHelp: ['Off by default. Reads short windows and runs one throttled OCR worker at a time. Leave off if the server overheats.', '默认关闭。只读取分散的短片段，同一时间只跑一个限速识别进程。服务器过热时请保持关闭。'],
+      bitmapHelp: ['Off by default. Uses PP-OCRv5 single-threaded throttled OCR across sampled windows. Leave off if the server overheats.', '默认关闭。使用 PP-OCRv5 单线程限速抽样识别图片字幕（支持简繁中英日及双语）。服务器过热时请保持关闭。'],
       reuse: ['Reuse matching subtitle tracks within a season', '同一季内复用相同规格的字幕识别结果'],
       reuseHelp: ['Reuse an embedded track after two episodes with matching tracks agree. Uncertain tracks are scanned individually.', '同规格内封轨道在两集识别一致后才复用；不确定的轨道单独扫描，不影响同集其他轨道。'],
       autoScan: ['Automatically scan new or updated library items', '新片入库或更新后自动增量扫描'],
       autoScanHelp: ['Off by default. Waits briefly after Jellyfin updates a movie or episode, then scans only that item in the background.', '默认关闭。在 Jellyfin 完成入库或刷新并短暂防抖后，仅在后台增量识别该条目。'],
       scanThis: ['Scan subtitles', '扫描此片字幕'],
-      applyThis: ['Apply titles', '应用此片标题'],
-      restoreThis: ['Restore titles', '恢复此片标题'],
       scanDiscThis: ['Scan Blu-ray', '探测此盘规格'],
       actionRunning: ['Running on this source…', '正在处理当前片源…'],
       actionDone: ['Updated this source.', '已更新当前片源。'],
       actionFailed: ['Could not update this source', '无法处理当前片源'],
       discChapters: ['chapters', '章'],
       discSubtitles: ['subtitles', '条字幕'],
-      mode: ['What the task should do', '任务模式'],
-      preview: ['Preview only (no title changes)', '仅预览（不改标题）'],
-      apply: ['Apply suggested titles', '应用建议标题'],
-      restore: ['Restore original titles', '恢复原标题'],
       save: ['Save', '保存'],
-      run: ['Run subtitle task', '运行字幕任务'],
+      run: ['Run subtitle scan', '运行字幕扫描'],
       discRun: ['Inspect Blu-ray editions', '识别蓝光版本'],
       discHelp: ['Run the disc task to check playlists for Dolby Vision. After it finishes, refresh results and select a Blu-ray ISO or BDMV source below.', '运行光盘任务以检查播放列表的杜比视界规格。任务完成后，刷新结果并在下方选择蓝光 ISO 或 BDMV 片源。'],
       discEditions: ['Blu-ray editions', '蓝光版本'],
@@ -200,26 +183,19 @@
       noTracks: ['No subtitle tracks were recorded for this source.', '当前片源没有字幕轨道记录。'],
       noSubtitleResult: ['No subtitle scan recorded for this source.', '当前片源没有字幕扫描记录。'],
       trackCount: ['Subtitle tracks', '字幕轨道'],
-      changed: ['Title change pending', '改名待应用'],
-      applied: ['Applied', '已应用'],
-      unchanged: ['Unchanged', '未变更'],
+      detected: ['Identified', '已识别'],
       insufficient: ['Insufficient evidence', '识别证据不足'],
       skipped: ['Skipped', '已跳过'],
       failed: ['Scan failed', '扫描失败'],
-      manual: ['Manually changed', '已手动修改'],
       notScanned: ['Not scanned', '未扫描'],
       readTracks: ['Could not read subtitle tracks', '无法读取字幕轨道'],
-      conflict: ['Language conflict', '语言冲突'],
       reused: ['Reused from this season', '同季复用'],
       limitedEffects: ['Limited ASS effects', '少量 ASS 效果'],
       fullEffects: ['Full effects', '完整特效'],
       noAssEffects: ['No detectable ASS effects found', '未发现可检测的 ASS 效果'],
       effectsNotChecked: ['Effects not checked', '未检测特效'],
-      current: ['Current Jellyfin title', 'Jellyfin 当前标题'],
-      original: ['Original title', '原标题'],
-      suggested: ['Suggested title', '建议标题'],
-      declaredLanguage: ['Language in original title', '原标题标注语言'],
-      detectedLanguage: ['Language from subtitle content', '识别出的语言'],
+      current: ['Original Jellyfin title', 'Jellyfin 原始标题'],
+      detectedTitle: ['Identified title (mReel)', '识别标题（mReel 显示）'],
       reason: ['Reason', '原因'],
       bitmapDisabled: ['Bitmap subtitle sampling is disabled.', '图片字幕抽样识别已关闭。'],
       missingDuration: ['Source duration is unavailable.', '无法获取片源时长。'],
@@ -272,14 +248,11 @@
       const bitmap = find('.maftyBitmap');
       const reuse = find('.maftyReuse');
       const autoScan = find('.maftyAutoScan');
-      const mode = find('.maftyMode');
       const saveButton = find('.maftySave');
       const run = find('.maftyRun');
       const discRun = find('.maftyDiscRun');
       const sourceActions = find('.maftySourceActions');
       const sourceScanButton = find('.maftySourceScan');
-      const sourceApplyButton = find('.maftySourceApply');
-      const sourceRestoreButton = find('.maftySourceRestore');
       const sourceDiscScanButton = find('.maftySourceDiscScan');
       const actionStatus = find('.maftyActionStatus');
       const search = find('.maftySearch');
@@ -376,7 +349,7 @@
       const renderTracks = rows => {
         const tracks = document.createDocumentFragment();
         for (const row of rows) {
-          const hasScanResult = row.Status !== 'skipped' && row.Status !== 'failed' && row.Status !== 'notScanned';
+          const hasScanResult = row.Status === 'detected' || row.Status === 'insufficient';
           const track = element('li', undefined, 'maftyPreviewTrack');
           const header = element('div', undefined, 'maftyPreviewTrackHeader');
           const codec = row.Codec?.toUpperCase();
@@ -395,13 +368,7 @@
             titles.append(field);
           };
           addTitle('current', row.Current || t('noTitle'));
-          if (hasScanResult) {
-            addTitle('original', row.Original || t('noTitle'));
-            if (row.Status === 'changed' || (row.Status === 'conflict' && row.Suggested !== row.Current))
-              addTitle('suggested', row.Suggested || t('noTitle'), 'maftyPreviewSuggested');
-            if (row.DeclaredLanguage && row.DeclaredLanguage !== row.DetectedLanguage) addTitle('declaredLanguage', row.DeclaredLanguage);
-            if (row.DetectedLanguage) addTitle('detectedLanguage', row.DetectedLanguage);
-          }
+          if (row.DetectedTitle) addTitle('detectedTitle', row.DetectedTitle, 'maftyPreviewSuggested');
           if (row.Reason) addTitle('reason', t(row.Reason));
           track.append(header, titles);
           tracks.append(track);
@@ -573,13 +540,11 @@
       const updateActionButtons = () => {
         const disabled = busy || sourceBusy || !loaded || !activeSource;
         sourceScanButton.disabled = disabled || textAvailable === false;
-        sourceApplyButton.disabled = disabled || textAvailable === false;
-        sourceRestoreButton.disabled = disabled;
         sourceDiscScanButton.disabled = disabled || !activeSource?.DiscItemId;
       };
       const updateButtons = () => {
         saveButton.disabled = busy || !loaded;
-        run.disabled = busy || !loaded || isActive(subtitleKey) || (textAvailable === false && mode.value !== 'restore');
+        run.disabled = busy || !loaded || isActive(subtitleKey) || textAvailable === false;
         discRun.disabled = busy || !loaded || isActive(discKey);
         updateActionButtons();
       };
@@ -647,8 +612,7 @@
         let failure = 'saveFailed';
         try {
           await ApiClient.updatePluginConfiguration(plugin, { LibraryIds: ids, EnableBitmapOcr: !bitmap.disabled && bitmap.checked,
-            ApplyTitles: mode.value === 'apply', RestoreTitles: mode.value === 'restore', ReuseSeasonSubtitles: reuse.checked,
-            AutoScanOnLibraryChange: autoScan.checked, AutoScanDelaySeconds: 60 });
+            ReuseSeasonSubtitles: reuse.checked, AutoScanOnLibraryChange: autoScan.checked, AutoScanDelaySeconds: 60 });
           if (!key) {
             status.textContent = t('saved');
             return;
@@ -682,12 +646,9 @@
       find('form').onsubmit = event => { event.preventDefault(); void save(); };
       run.onclick = () => void save(subtitleKey);
       discRun.onclick = () => void save(discKey);
-      sourceScanButton.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan?mode=preview', renderTracks);
-      sourceApplyButton.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan?mode=apply', renderTracks);
-      sourceRestoreButton.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan?mode=restore', renderTracks);
+      sourceScanButton.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan', renderTracks);
       sourceDiscScanButton.onclick = () => activeSource?.DiscItemId && void runSourceAction(resultUrl + '/' + activeSource.DiscItemId + '/' + activeSource.Id + '/Disc/Scan', renderDisc);
       refreshButton.onclick = () => { if (!busy) void refresh(); };
-      mode.onchange = updateButtons;
       locale.onchange = () => {
         localStorage.setItem(localeKey, locale.value);
         localize();
@@ -710,7 +671,6 @@
         bitmap.checked = !!config.EnableBitmapOcr;
         reuse.checked = !!config.ReuseSeasonSubtitles;
         autoScan.checked = !!config.AutoScanOnLibraryChange;
-        mode.value = config.RestoreTitles ? 'restore' : config.ApplyTitles ? 'apply' : 'preview';
         loaded = true;
         await refresh();
       } catch (error) {

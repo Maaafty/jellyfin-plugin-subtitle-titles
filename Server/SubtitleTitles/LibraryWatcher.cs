@@ -26,7 +26,7 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
 }
 
 /// <summary>
-/// 监听媒体库入库与更新事件，经防抖合并后在后台低并发执行新增/变更条目的字幕与蓝光增量识别。
+/// 监听媒体库入库与更新事件，经防抖合并后在后台低并发执行新增/变更条目的纯只读字幕与蓝光增量识别。
 /// </summary>
 internal sealed class LibraryWatcher(
     ILibraryManager library,
@@ -127,8 +127,6 @@ internal sealed class LibraryWatcher(
             LibraryIds = config.LibraryIds,
             EnableBitmapOcr = config.EnableBitmapOcr,
             ReuseSeasonSubtitles = false,
-            ApplyTitles = config.ApplyTitles && !config.RestoreTitles,
-            RestoreTitles = false,
             AutoScanOnLibraryChange = config.AutoScanOnLibraryChange,
             AutoScanDelaySeconds = config.AutoScanDelaySeconds,
         };

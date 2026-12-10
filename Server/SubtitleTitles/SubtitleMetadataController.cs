@@ -12,7 +12,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
 /// <summary>
-/// 面向普通已登录播放用户的只读字幕识别结果接口，客户端无需插件修改 Jellyfin 数据库即可读取建议标题与 ASS 特效标记。
+/// 面向普通已登录播放用户的只读字幕识别结果接口，直接返回插件缓存中的干净语言标题与 ASS 特效级别。
 /// </summary>
 [ApiController]
 [Authorize]
@@ -37,7 +37,7 @@ public sealed class SubtitleMetadataController(
     [HttpGet]
     public async Task<ActionResult<InspectionCatalog>> Get(Guid itemId, Guid sourceId, CancellationToken ct)
     {
-        if (ResolveSourcePath(itemId, sourceId) is not { } sourcePath) return NotFound();
+        if (!HasAccessToSource(itemId, sourceId)) return NotFound();
         var recordPath = Path.Combine(paths.DataPath, ScanTask.StateDirectory, sourceId.ToString("N") + ".json");
         FileStream file;
         try { file = System.IO.File.OpenRead(recordPath); }
@@ -53,22 +53,17 @@ public sealed class SubtitleMetadataController(
         if (record is null || record.SourceIssue is not null) return new InspectionCatalog([]);
 
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
-        var identities = record.TitleHistory is { Length: > 0 }
-            ? ScanTask.UniqueIdentities(sourcePath, streams) : null;
-
         var inspections = new List<TrackInspection>();
         foreach (var stream in streams.Where(s => s.Type == MediaStreamType.Subtitle).OrderBy(s => s.Index))
         {
-            var described = PreviewController.DescribeTrack(record, identities?.GetValueOrDefault(stream.Index), stream);
-            if (described.Status is "skipped" or "failed" or "notScanned" or "insufficient") continue;
-            // 若用户手动改过标题或语言冲突，不覆盖标题，但仍可透传已检测到的 ASS 特效状态。
-            var suggestedTitle = described.Status is "manual" or "conflict" ? null : described.Suggested;
+            var described = PreviewController.DescribeTrack(record, stream);
+            if (described.Status != "detected") continue;
             var track = Array.Find(record.Tracks, edit => edit.Index == stream.Index && edit.Codec == stream.Codec);
             inspections.Add(new TrackInspection(
                 stream.Index,
                 described.Codec,
                 stream.IsExternal,
-                suggestedTitle,
+                described.DetectedTitle,
                 described.Effects,
                 track?.Languages,
                 described.Status));
@@ -77,15 +72,13 @@ public sealed class SubtitleMetadataController(
         return new InspectionCatalog(inspections.ToArray());
     }
 
-    private string? ResolveSourcePath(Guid itemId, Guid sourceId)
+    private bool HasAccessToSource(Guid itemId, Guid sourceId)
     {
         if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var userId) || userId == Guid.Empty
             || users.GetUserById(userId) is not { } user || !user.HasPermission(PermissionKind.EnableMediaPlayback)
             || library.GetItemById<Video>(itemId, user) is not { } item)
-            return null;
+            return false;
         var source = item.GetMediaSources(false).FirstOrDefault(s => Guid.TryParse(s.Id, out var id) && id == sourceId);
-        if (source?.Path is not { } path || (sourceId != itemId && library.GetItemById<Video>(sourceId, user) is null))
-            return null;
-        return path;
+        return source?.Path is not null && (sourceId == itemId || library.GetItemById<Video>(sourceId, user) is not null);
     }
 }
