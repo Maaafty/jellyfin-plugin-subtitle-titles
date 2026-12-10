@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Common.Api;
@@ -24,12 +25,64 @@ public sealed class PreviewController(
     IMediaEncoder encoder,
     ILoggerFactory loggerFactory) : ControllerBase
 {
-    public sealed record Source(Guid Id, string Name, string? File, int? Season, int? Episode,
-        bool HasSubtitleResult, Guid? DiscItemId = null, bool HasDiscResult = false);
-    public sealed record Poster(Guid Id, string Name, int? Year, Guid? ImageId, bool IsSeries, Source[] Sources,
-        int ScannedSources, int TotalSources, int DiscScanned, int DiscTotal);
-    public sealed record Catalog(bool TextAvailable, bool BitmapAvailable, Poster[] Posters,
-        int TotalSources, int ScannedSources, int TotalDiscs, int ScannedDiscs);
+    private readonly record struct SubtitleCacheSummary(
+        bool HasIssue,
+        int DetectedCount,
+        int EffectsCount,
+        int IssueCount);
+
+    private readonly record struct DiscCacheSummary(
+        string State,
+        string? DolbyVisionLabel);
+
+    private static readonly ConcurrentDictionary<string, (long Ticks, SubtitleCacheSummary Summary)> SubtitleSummaryCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, (long Ticks, DiscCacheSummary Summary)> DiscSummaryCache = new(StringComparer.Ordinal);
+
+    public sealed record Source(
+        Guid Id,
+        string Name,
+        string? File,
+        int? Season,
+        int? Episode,
+        bool HasSubtitleResult,
+        Guid? DiscItemId = null,
+        bool HasDiscResult = false,
+        int SubtitleCount = 0,
+        string SubtitleState = "pending",
+        int DetectedCount = 0,
+        int EffectsCount = 0,
+        int IssueCount = 0,
+        string? DiscState = null,
+        string? DolbyVisionLabel = null);
+
+    public sealed record Poster(
+        Guid Id,
+        string Name,
+        int? Year,
+        Guid? ImageId,
+        bool IsSeries,
+        Source[] Sources,
+        int SubtitleSourcesScanned,
+        int SubtitleSourcesTotal,
+        int EffectsTracks,
+        int IssueSources,
+        int DiscScanned,
+        int DiscTotal,
+        string? DolbyVisionLabel);
+
+    public sealed record Catalog(
+        bool TextAvailable,
+        bool BitmapAvailable,
+        Poster[] Posters,
+        int SubtitleSourcesTotal,
+        int SubtitleSourcesScanned,
+        int EffectsTracks,
+        int EffectsTitles,
+        int DiscTotal,
+        int DiscScanned,
+        int DiscDolbyVision,
+        int IssueTitles);
+
     public sealed record Subtitle(int Index, string Codec, string? Current, string? DetectedTitle,
         string Status, bool Reused, string? Effects, string? Reason);
 
@@ -39,8 +92,8 @@ public sealed class PreviewController(
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var selected = plugin.Configuration.LibraryIds.ToHashSet();
         Dictionary<Guid, (BaseItem Item, bool IsSeries, Dictionary<Guid, Source> Sources)> groups = [];
-        var scannedSubtitles = ReadScannedIds(StateFolder);
-        var scannedDiscs = ReadScannedIds(DiscStateFolder);
+        var subtitleSummaries = ReadSubtitleSummaries(StateFolder, ct);
+        var discSummaries = ReadDiscSummaries(DiscStateFolder, ct);
 
         if (selected.Count != 0)
         {
@@ -69,20 +122,41 @@ public sealed class PreviewController(
                         var version = id != item.Id && library.GetItemById(id) is Video video
                             && video.GetAncestorIds().Any(selected.Contains) ? video : item;
                         bool isDisc = DiscVolume.IsDisc(source.Path);
+                        int subtitleCount = source.MediaStreams?.Count(s => s.Type == MediaStreamType.Subtitle) ?? 0;
+                        bool hasSubRecord = subtitleSummaries.TryGetValue(id, out var subSummary);
+                        string subState = subtitleCount == 0 && !hasSubRecord
+                            ? "none"
+                            : !hasSubRecord
+                                ? "pending"
+                                : subSummary.HasIssue ? "issue" : "ok";
+                        DiscCacheSummary discSummary = default;
+                        bool hasDiscRecord = isDisc && discSummaries.TryGetValue(id, out discSummary);
+                        string? discState = isDisc ? (hasDiscRecord ? discSummary.State : "pending") : null;
+                        string? dvLabel = hasDiscRecord ? discSummary.DolbyVisionLabel : null;
+
                         AddSource(
                             version,
                             id,
                             source.Path,
-                            hasSubtitleResult: scannedSubtitles.Contains(id),
+                            hasSubtitleResult: hasSubRecord,
                             discItemId: isDisc ? item.Id : null,
-                            hasDiscResult: isDisc && scannedDiscs.Contains(id));
+                            hasDiscResult: hasDiscRecord,
+                            subtitleCount: subtitleCount,
+                            subtitleState: subState,
+                            detectedCount: hasSubRecord ? subSummary.DetectedCount : 0,
+                            effectsCount: hasSubRecord ? subSummary.EffectsCount : 0,
+                            issueCount: hasSubRecord ? subSummary.IssueCount : 0,
+                            discState: discState,
+                            dolbyVisionLabel: dvLabel);
                     }
                 }
                 start += items.Count;
             }
         }
 
-        int totalSources = 0, totalScanned = 0, totalDiscs = 0, discScannedAll = 0;
+        int totalSubSources = 0, scannedSubSources = 0, totalEffectsTracks = 0, effectsTitles = 0;
+        int totalDiscs = 0, scannedDiscs = 0, dvDiscs = 0, issueTitles = 0;
+
         var posters = groups.Values
             .OrderBy(group => group.Item.Name, StringComparer.CurrentCultureIgnoreCase)
             .ThenBy(group => group.Item.ProductionYear ?? 0)
@@ -93,13 +167,23 @@ public sealed class PreviewController(
                     .ThenBy(source => source.Episode ?? int.MaxValue)
                     .ThenBy(source => source.File, StringComparer.Ordinal)
                     .ToArray();
-                int scanned = orderedSources.Count(s => s.HasSubtitleResult);
+                int subTotal = orderedSources.Count(s => s.SubtitleState != "none");
+                int subScanned = orderedSources.Count(s => s.SubtitleState is "ok" or "issue");
+                int fxTracks = orderedSources.Sum(s => s.EffectsCount);
+                int issues = orderedSources.Count(s => s.SubtitleState == "issue" || s.DiscState is "failed" or "unknown");
                 int discTotal = orderedSources.Count(s => s.DiscItemId is not null);
                 int discScanned = orderedSources.Count(s => s.HasDiscResult);
-                totalSources += orderedSources.Length;
-                totalScanned += scanned;
+                string? posterDv = orderedSources.Select(s => s.DolbyVisionLabel).FirstOrDefault(l => !string.IsNullOrEmpty(l));
+
+                totalSubSources += subTotal;
+                scannedSubSources += subScanned;
+                totalEffectsTracks += fxTracks;
+                if (fxTracks > 0) effectsTitles++;
                 totalDiscs += discTotal;
-                discScannedAll += discScanned;
+                scannedDiscs += discScanned;
+                dvDiscs += orderedSources.Count(s => s.DiscState == "dv");
+                if (issues > 0) issueTitles++;
+
                 return new Poster(
                     group.Item.Id,
                     group.Item.Name,
@@ -107,16 +191,43 @@ public sealed class PreviewController(
                     group.Item.HasImage(ImageType.Primary) ? group.Item.Id : null,
                     group.IsSeries,
                     orderedSources,
-                    scanned,
-                    orderedSources.Length,
+                    subScanned,
+                    subTotal,
+                    fxTracks,
+                    issues,
                     discScanned,
-                    discTotal);
+                    discTotal,
+                    posterDv);
             })
             .ToArray();
-        return new(plugin.Tools.Available, plugin.Tools.BitmapAvailable, posters,
-            totalSources, totalScanned, totalDiscs, discScannedAll);
 
-        void AddSource(BaseItem item, Guid id, string? path, bool hasSubtitleResult, Guid? discItemId = null, bool hasDiscResult = false)
+        return new(
+            plugin.Tools.Available,
+            plugin.Tools.BitmapAvailable,
+            posters,
+            totalSubSources,
+            scannedSubSources,
+            totalEffectsTracks,
+            effectsTitles,
+            totalDiscs,
+            scannedDiscs,
+            dvDiscs,
+            issueTitles);
+
+        void AddSource(
+            BaseItem item,
+            Guid id,
+            string? path,
+            bool hasSubtitleResult,
+            Guid? discItemId,
+            bool hasDiscResult,
+            int subtitleCount,
+            string subtitleState,
+            int detectedCount,
+            int effectsCount,
+            int issueCount,
+            string? discState,
+            string? dolbyVisionLabel)
         {
             var episode = item as Episode;
             var poster = episode?.Series ?? (item is Video { PrimaryVersionId: { } primaryId }
@@ -129,21 +240,30 @@ public sealed class PreviewController(
                     HasSubtitleResult = existing.HasSubtitleResult || hasSubtitleResult,
                     DiscItemId = existing.DiscItemId ?? discItemId,
                     HasDiscResult = existing.HasDiscResult || hasDiscResult,
+                    SubtitleCount = Math.Max(existing.SubtitleCount, subtitleCount),
+                    SubtitleState = existing.SubtitleState is "ok" or "issue" ? existing.SubtitleState : subtitleState,
+                    DetectedCount = Math.Max(existing.DetectedCount, detectedCount),
+                    EffectsCount = Math.Max(existing.EffectsCount, effectsCount),
+                    IssueCount = Math.Max(existing.IssueCount, issueCount),
+                    DiscState = existing.DiscState ?? discState,
+                    DolbyVisionLabel = existing.DolbyVisionLabel ?? dolbyVisionLabel,
                 }
-                : new(id, item.Name, Path.GetFileName(path), episode?.ParentIndexNumber,
-                    episode is null ? null : EpisodeNumber.Resolve(episode, path), hasSubtitleResult, discItemId, hasDiscResult);
-        }
-
-        static HashSet<Guid> ReadScannedIds(string folder)
-        {
-            var ids = new HashSet<Guid>();
-            if (!Directory.Exists(folder)) return ids;
-            foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*.json"))
-            {
-                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out var id))
-                    ids.Add(id);
-            }
-            return ids;
+                : new(
+                    id,
+                    item.Name,
+                    Path.GetFileName(path),
+                    episode?.ParentIndexNumber,
+                    episode is null ? null : EpisodeNumber.Resolve(episode, path),
+                    hasSubtitleResult,
+                    discItemId,
+                    hasDiscResult,
+                    subtitleCount,
+                    subtitleState,
+                    detectedCount,
+                    effectsCount,
+                    issueCount,
+                    discState,
+                    dolbyVisionLabel);
         }
     }
 
@@ -269,6 +389,128 @@ public sealed class PreviewController(
         "sup" or "dvd" or "dvb" or "xsub" => effect == AssEffects.Full ? "Full" : "NotChecked",
         _ => null,
     };
+
+    private static Dictionary<Guid, SubtitleCacheSummary> ReadSubtitleSummaries(string folder, CancellationToken ct)
+    {
+        var results = new Dictionary<Guid, SubtitleCacheSummary>();
+        if (!Directory.Exists(folder)) return results;
+        foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*.json"))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out var id)) continue;
+            long ticks = file.LastWriteTimeUtc.Ticks;
+            if (SubtitleSummaryCache.TryGetValue(file.FullName, out var cached) && cached.Ticks == ticks)
+            {
+                results[id] = cached.Summary;
+                continue;
+            }
+            var summary = ParseSubtitleSummary(file.FullName);
+            SubtitleSummaryCache[file.FullName] = (ticks, summary);
+            results[id] = summary;
+        }
+        return results;
+    }
+
+    private static SubtitleCacheSummary ParseSubtitleSummary(string path)
+    {
+        try
+        {
+            using var stream = System.IO.File.OpenRead(path);
+            var record = JsonSerializer.Deserialize<ScanTask.ScanRecord>(stream);
+            if (record is null) return new(true, 0, 0, 1);
+            int failedIssues = 0;
+            if (record.SourceIssue is not null && record.SourceIssue != "bitmapDisabled")
+                failedIssues++;
+            if (record.Issues is { Length: > 0 })
+            {
+                foreach (var issue in record.Issues)
+                {
+                    if (issue.Reason is not ("bitmapDisabled" or "bitmapLanguageSkipped" or "missingDuration" or "unsupported"))
+                        failedIssues++;
+                }
+            }
+            int detected = 0, effects = 0, inconclusive = 0;
+            foreach (var track in record.Tracks)
+            {
+                bool hasLang = !track.BitmapInconclusive && TitleRules.FormatTitle(track.Language, track.Languages) is not null;
+                bool hasFx = track.Effect == AssEffects.Full;
+                if (hasLang) detected++;
+                if (hasFx) effects++;
+                if (!hasLang && !hasFx) inconclusive++;
+            }
+            // 只要存在明确失败，或该片源全部已扫轨道均无有效结论时标为需关注。
+            int issueCount = failedIssues + (detected == 0 && effects == 0 && inconclusive > 0 ? inconclusive : 0);
+            return new(issueCount > 0, detected, effects, issueCount);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return new(true, 0, 0, 1);
+        }
+    }
+
+    private static Dictionary<Guid, DiscCacheSummary> ReadDiscSummaries(string folder, CancellationToken ct)
+    {
+        var results = new Dictionary<Guid, DiscCacheSummary>();
+        if (!Directory.Exists(folder)) return results;
+        foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*.json"))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out var id)) continue;
+            long ticks = file.LastWriteTimeUtc.Ticks;
+            if (DiscSummaryCache.TryGetValue(file.FullName, out var cached) && cached.Ticks == ticks)
+            {
+                results[id] = cached.Summary;
+                continue;
+            }
+            var summary = ParseDiscSummary(file.FullName);
+            DiscSummaryCache[file.FullName] = (ticks, summary);
+            results[id] = summary;
+        }
+        return results;
+    }
+
+    private static DiscCacheSummary ParseDiscSummary(string path)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(path));
+            JsonElement probes;
+            if (doc.RootElement.TryGetProperty("Probes", out var wrapped) && wrapped.ValueKind == JsonValueKind.Object)
+                probes = wrapped;
+            else
+                probes = doc.RootElement;
+
+            string? bestDv = null;
+            bool anyProbe = false, anyNoEl = false, anyFailed = false, anyUnknown = false;
+            foreach (var entry in probes.EnumerateObject())
+            {
+                if (entry.Value.ValueKind != JsonValueKind.Object || !entry.Value.TryGetProperty("Result", out var res))
+                    continue;
+                anyProbe = true;
+                var status = res.TryGetProperty("Status", out var s) ? s.GetString() : null;
+                if (status == "confirmed")
+                {
+                    int? profile = res.TryGetProperty("Profile", out var p) && p.ValueKind == JsonValueKind.Number ? p.GetInt32() : null;
+                    string? layer = res.TryGetProperty("EnhancementLayer", out var l) ? l.GetString() : null;
+                    bestDv = profile is int pf
+                        ? (string.IsNullOrEmpty(layer) ? $"DV P{pf}" : $"DV P{pf} {layer}")
+                        : "DV";
+                }
+                else if (status == "no-enhancement-layer") anyNoEl = true;
+                else if (status == "failed") anyFailed = true;
+                else if (status == "unknown") anyUnknown = true;
+            }
+            if (bestDv is not null) return new("dv", bestDv);
+            if (anyNoEl) return new("no-dv", null);
+            if (anyFailed) return new("failed", null);
+            if (anyUnknown) return new("unknown", null);
+            return new(anyProbe ? "unknown" : "pending", null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return new("failed", null);
+        }
+    }
 
     private string StateFolder => Path.Combine(paths.DataPath, ScanTask.StateDirectory);
     private string DiscStateFolder => Path.Combine(paths.DataPath, DiscEditionStore.StateDirectory);
