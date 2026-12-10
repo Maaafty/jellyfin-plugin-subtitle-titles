@@ -18,6 +18,21 @@ public sealed class SubtitleRulesTests
     }
 
     [Fact]
+    public void TitleRulesSupportsSimplifiedTraditionalEnglishAndJapaneseBilingualPairs()
+    {
+        Assert.Equal("简英双语", TitleRules.Suggest("中文", Language.Simplified, AssEffects.None, out var c1, "zh,en"));
+        Assert.False(c1);
+        Assert.Equal("繁英双语", TitleRules.Suggest("中文", Language.Traditional, AssEffects.None, out var c2, "zh,en"));
+        Assert.False(c2);
+        Assert.Equal("简日双语", TitleRules.Suggest("中文", Language.Simplified, AssEffects.None, out var c3, "zh,ja"));
+        Assert.False(c3);
+        Assert.Equal("繁日双语", TitleRules.Suggest("中文", Language.Traditional, AssEffects.None, out var c4, "zh,ja"));
+        Assert.False(c4);
+        Assert.Equal("日语", TitleRules.Suggest("", Language.Unknown, AssEffects.None, out var c5, "ja"));
+        Assert.False(c5);
+    }
+
+    [Fact]
     public void TitleRulesDetectsScriptConflictWithoutOverwritingOriginal()
     {
         var proposed = TitleRules.Suggest("繁体中文 [字幕组]", Language.Simplified, AssEffects.None, out var conflict, "zh");
@@ -52,5 +67,48 @@ public sealed class SubtitleRulesTests
         Assert.Equal("linux-arm64", BundledTools.RuntimeFolderFor(isLinux: true, Architecture.Arm64));
         Assert.Null(BundledTools.RuntimeFolderFor(isLinux: false, Architecture.Arm64));
         Assert.Null(BundledTools.RuntimeFolderFor(isLinux: true, Architecture.X86));
+    }
+
+    [Fact]
+    public void SampleWindowsSkipsSmallOrShortFilesAndCoversTimelineForLargeMovies()
+    {
+        const long gib = 1L * 1024 * 1024 * 1024;
+        Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: gib - 1));
+        Assert.Empty(Recognition.TextSampleWindows(durationSeconds: 1400, fileBytes: 10 * gib));
+
+        var windows = Recognition.TextSampleWindows(durationSeconds: 7200, fileBytes: 40 * gib);
+        Assert.Equal(5, windows.Length);
+        Assert.All(windows, w => Assert.Equal(120, w.DurationSeconds));
+        // 确认前中后三段均有覆盖且互不重叠
+        Assert.True(windows[0].StartSeconds < 1200);
+        Assert.True(windows[2].StartSeconds > 3000 && windows[2].StartSeconds < 4200);
+        Assert.True(windows[4].StartSeconds > 6000);
+        for (int i = 1; i < windows.Length; i++)
+            Assert.True(windows[i].StartSeconds >= windows[i - 1].StartSeconds + windows[i - 1].DurationSeconds);
+    }
+
+    [Fact]
+    public void RecognitionAssMergesMultipleSampledWindowFilesWithAbsoluteTimestamps()
+    {
+        // 模拟 3 个窗口各自带 [Script Info] / [Events] 头部合并后的 ASS 行序列
+        var merged = new List<string>();
+        int[] baseMinutes = [12, 48, 86];
+        foreach (int totalMinutes in baseMinutes)
+        {
+            int hours = totalMinutes / 60;
+            int minutes = totalMinutes % 60;
+            merged.Add("[Script Info]");
+            merged.Add("Title: Window");
+            merged.Add("[Events]");
+            merged.Add("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text");
+            for (int i = 0; i < 5; i++)
+            {
+                int sec = i * 5;
+                merged.Add($"Dialogue: 0,{hours}:{minutes:D2}:{sec:D2}.00,{hours}:{minutes:D2}:{sec + 2:D2}.00,Default,,0,0,0,,{{\\move(0,0,10,10)}}Sample {totalMinutes}-{i}");
+            }
+        }
+        var (cues, effects) = Recognition.Ass(merged);
+        Assert.Equal(15, cues.Count);
+        Assert.Equal(AssEffects.Full, effects);
     }
 }

@@ -13,6 +13,32 @@ internal static partial class Recognition
     private const double BitmapRegionCap = 2;
     private const double MinimumBitmapSupport = 2;
     private const double MinimumBitmapOutsidePeak = .55;
+    private const long TextSampleThresholdBytes = 1L * 1024 * 1024 * 1024;
+    private const double TextSampleMinimumDurationSeconds = 25 * 60;
+    private const double TextSampleWindowSeconds = 120;
+    private static readonly double[] TextSamplePositions = [0.12, 0.32, 0.52, 0.72, 0.88];
+
+    /// <summary>
+    /// 对大于 1 GiB 且时长 >= 25 分钟的内封视频计算前中后 5 个跳读时间窗口，避免全片顺序读盘。
+    /// </summary>
+    internal static (double StartSeconds, double DurationSeconds)[] TextSampleWindows(double durationSeconds, long fileBytes)
+    {
+        if (fileBytes < TextSampleThresholdBytes || durationSeconds < TextSampleMinimumDurationSeconds)
+            return [];
+        var windows = new List<(double Start, double Duration)>(TextSamplePositions.Length);
+        double previousEnd = 0;
+        foreach (double fraction in TextSamplePositions)
+        {
+            double start = Math.Floor(durationSeconds * fraction);
+            if (start < previousEnd) start = previousEnd;
+            double remaining = durationSeconds - start;
+            if (remaining < 10) break;
+            double length = Math.Min(TextSampleWindowSeconds, remaining);
+            windows.Add((start, length));
+            previousEnd = start + length;
+        }
+        return windows.Count >= 3 ? windows.ToArray() : [];
+    }
 
     private sealed class BitmapRegion
     {
@@ -208,7 +234,8 @@ internal static partial class Recognition
             foreach (var line in image.Lines)
             {
                 if (line.Confidence < MinimumBitmapOcr || lines.Contains(line.Text)) continue;
-                if ((!chineseOnly && line.Text.Count(char.IsLetter) >= 5) || Han().Count(line.Text) >= 3) lines.Add(line.Text);
+                if ((!chineseOnly && (line.Text.Count(char.IsLetter) >= 5 || Kana().Count(line.Text) >= 3))
+                    || Han().Count(line.Text) >= 3) lines.Add(line.Text);
             }
         }
         if (lines.Count == 0) return null;

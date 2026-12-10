@@ -8,7 +8,7 @@ case "$arch" in
     *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 out="/out/runtime/$runtime"
-mkdir -p "$out"/{bin,lib,opencc,tessdata,licenses}
+mkdir -p "$out"/{bin,lib,opencc,ppocrv5,licenses}
 # Bookworm's libraries run on Bookworm or newer; keep the target's own glibc.
 . /etc/os-release
 [[ $VERSION_CODENAME == bookworm ]]
@@ -31,8 +31,14 @@ Acquire::https::CaInfo "/builder-ca.pem";
 Acquire::Retries "2";
 EOF
 apt-get -qq update
-apt-get -yqq install --no-install-recommends ca-certificates opencc libbluray-dev libtesseract-dev tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng fasttext g++ make patch pkg-config xz-utils zlib1g-dev
+apt-get -yqq install --no-install-recommends ca-certificates opencc libbluray-dev fasttext g++ make patch pkg-config xz-utils zlib1g-dev
 install -m 755 /usr/bin/{opencc,fasttext} "$out/bin/"
+
+# 解压官方 ONNX Runtime C++ 运行时库（MIT 协议，最高仅依赖 GLIBC_2.28）
+mkdir -p /tmp/ort
+tar -xzf "/out/onnxruntime-$runtime.tgz" -C /tmp/ort --strip-components=1
+cp -a /tmp/ort/lib/libonnxruntime.so* "$out/lib/"
+cp /tmp/ort/LICENSE "$out/licenses/onnxruntime.txt"
 
 # Build only local-file demuxers and bitmap decoders; no video decoding or external protocols.
 tar -xJf /out/ffmpeg-7.1.3.tar.xz -C /tmp
@@ -84,7 +90,8 @@ EOF
     make -s -j6 install
 )
 PKG_CONFIG_PATH=/tmp/mafty-ffmpeg/lib/pkgconfig g++ -std=c++20 -O2 -Wall -Wextra -Werror /bitmap-ocr.cpp \
-    -o "$out/bin/bitmap-ocr" $(PKG_CONFIG_PATH=/tmp/mafty-ffmpeg/lib/pkgconfig pkg-config --cflags --libs libavformat libavcodec libavutil libbluray tesseract)
+    -I/tmp/ort/include -L/tmp/ort/lib -lonnxruntime \
+    -o "$out/bin/bitmap-ocr" $(PKG_CONFIG_PATH=/tmp/mafty-ffmpeg/lib/pkgconfig pkg-config --cflags --libs libavformat libavcodec libavutil libbluray)
 for name in avformat avcodec avutil; do
     for library in /tmp/mafty-ffmpeg/lib/lib"$name".so.*; do
         [[ $(basename "$library") =~ \.so\.[0-9]+$ ]] && cp -L "$library" "$out/lib/"
@@ -92,17 +99,14 @@ for name in avformat avcodec avutil; do
 done
 cp "$ffmpeg/COPYING.LGPLv2.1" "$out/licenses/ffmpeg.txt"
 cp -a /usr/share/opencc/. "$out/opencc/"
-# Only the installed models used by this plugin are redistributed.
-tessdata=$(dirname "$(find /usr/share/tesseract-ocr -name eng.traineddata -print -quit)")
-cp "$tessdata"/{eng,chi_sim,chi_tra}.traineddata "$out/tessdata/"
 
 packages=$(mktemp)
-printf '%s\n' opencc libopencc-data tesseract-ocr-chi-sim tesseract-ocr-chi-tra tesseract-ocr-eng fasttext >"$packages"
-LD_LIBRARY_PATH=/tmp/mafty-ffmpeg/lib ldd /usr/bin/opencc /usr/bin/fasttext "$out/bin/bitmap-ocr" > /tmp/mafty-ldd
+printf '%s\n' opencc libopencc-data fasttext >"$packages"
+LD_LIBRARY_PATH=/tmp/mafty-ffmpeg/lib:/tmp/ort/lib ldd /usr/bin/opencc /usr/bin/fasttext "$out/bin/bitmap-ocr" > /tmp/mafty-ldd
 if grep -F 'not found' /tmp/mafty-ldd; then exit 1; fi
 awk '/=> \// {print $1, $3}' /tmp/mafty-ldd | sort -u | while read -r soname file; do
     # Dynamic loader and libc must come from the same runtime.
-    [[ "$file" != /tmp/mafty-ffmpeg/* ]] || continue
+    [[ "$file" != /tmp/mafty-ffmpeg/* && "$file" != /tmp/ort/* ]] || continue
     case "$soname" in libc.so.*|libm.so.*|libmvec.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|ld-linux-*) continue ;; esac
     cp -L "$file" "$out/lib/$soname"
     owner=$(dpkg-query -S "$file" 2>/dev/null || dpkg-query -S "$(realpath "$file")" 2>/dev/null || dpkg-query -S "${file#/usr}" 2>/dev/null)

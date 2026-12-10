@@ -26,8 +26,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     internal const string StateDirectory = "mafty-subtitle-titles";
     internal const string TaskKey = "MaftySubtitleTitles";
     private const int BitmapEvidenceVersion = 2;
-    private const int PreviousBitmapRecognitionVersion = 3;
-    private const int BitmapRecognitionVersion = 4;
+    private const int PreviousBitmapRecognitionVersion = 4;
+    private const int BitmapRecognitionVersion = 5;
     internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TitleChange[]? TitleHistory = null,
         TrackIssue[]? Issues = null, string? SourceIssue = null);
     internal sealed record TrackIssue(int Index, string? Codec, string Reason);
@@ -382,31 +382,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                         AddIssue(input.Stream, "missingDuration");
                         continue;
                     }
-                    var sampleFile = bitmapReviewAvailable ? Path.Combine(work, $"{input.Stream.Index}.ocr-samples") : null;
                     try
                     {
                         var images = disc is null
                             ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index,
-                                duration, sampleFile, ct).ConfigureAwait(false)
+                                duration, ct).ConfigureAwait(false)
                             : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index),
-                                duration, sampleFile, ct).ConfigureAwait(false);
+                                duration, ct).ConfigureAwait(false);
                         var (detected, languages) = await Recognition.DetectBitmap(images, tools, work, ct).ConfigureAwait(false);
-                        bool attemptedScriptReview = false;
-                        if (sampleFile is not null && ShouldReviewBitmapScript(detected, languages))
-                        {
-                            attemptedScriptReview = true;
-                            try
-                            {
-                                var reviewed = await tools.ReviewBitmap(sampleFile, ct).ConfigureAwait(false);
-                                detected = await Recognition.DetectBitmapScript(reviewed, tools, work, ct).ConfigureAwait(false);
-                            }
-                            catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException
-                                or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException)
-                            {
-                                log.LogInformation("Bitmap Chinese script review failed: {Title} track {Track} – {Reason}",
-                                    title, input.Stream.Index, ex.Message);
-                            }
-                        }
                         if (languages.Length == 0)
                         {
                             var prior = Find(cached, input.Stream);
@@ -416,53 +399,79 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                                 BitmapVersion: BitmapRecognitionVersion));
                             log.LogInformation("Bitmap subtitle unchanged: {Title} track {Track} – sampled evidence insufficient", title, input.Stream.Index);
                         }
-                        else AddEdit(input.Stream, detected, AssEffects.None, languages, BitmapRecognitionVersion, attemptedScriptReview);
+                        else AddEdit(input.Stream, detected, AssEffects.None, languages, BitmapRecognitionVersion, bitmapScriptReviewAttempted: true);
                     }
                     catch (Exception ex) when (IsScanError(ex))
                     {
                         AddIssue(input.Stream, "scanFailed");
                         log.LogInformation("Bitmap subtitle failed: {Title} track {Track} – {Reason}", title, input.Stream.Index, ex.Message);
                     }
-                    finally
-                    {
-                        if (sampleFile is not null)
-                        {
-                            try { File.Delete(sampleFile); }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                log.LogWarning(ex, "Bitmap sample cleanup failed: {Title} track {Track}", title, input.Stream.Index);
-                            }
-                        }
-                    }
                 }
                 foreach (var group in selected.Where(input => !IsBitmap(input)).GroupBy(input => input.Path, StringComparer.Ordinal))
                 {
-                    var args = new List<string> { "-nostdin", "-v", "error", "-i", group.Key };
-                    foreach (var input in group)
+                    var groupInputs = group.ToArray();
+                    bool isEmbeddedGroup = !groupInputs[0].Stream.IsExternal;
+                    long fileBytes = isEmbeddedGroup ? new FileInfo(group.Key).Length : 0;
+                    var windows = isEmbeddedGroup ? Recognition.TextSampleWindows(duration, fileBytes) : [];
+
+                    var extractedResults = new Dictionary<int, (List<string> Cues, AssEffects Effects)>();
+                    bool sampledOk = false;
+                    if (windows.Length > 0)
                     {
-                        args.AddRange(["-map", input.Stream.IsExternal ? "0:s:0" : $"0:{input.Stream.Index}",
-                            "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, Output(work, input)]);
+                        sampledOk = await TryExtractSampledTextAsync(group.Key, groupInputs, windows, work, extractedResults, ct).ConfigureAwait(false);
+                        // 若跳读抽样未抽到足够对白（如无索引容器或极稀疏对白），自动回退全量提取以保精度。
+                        if (sampledOk && groupInputs.Any(input => !extractedResults.TryGetValue(input.Stream.Index, out var res) || res.Cues.Count < 8))
+                        {
+                            log.LogDebug("Sampled text subtitle cues too sparse for {Title} [{File}]; falling back to full extract",
+                                title, Path.GetFileName(group.Key));
+                            extractedResults.Clear();
+                            sampledOk = false;
+                        }
                     }
-                    try { await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromHours(2)).ConfigureAwait(false); }
-                    catch (Exception ex) when (IsScanError(ex))
+
+                    if (!sampledOk)
                     {
-                        foreach (var input in group) AddIssue(input.Stream, "scanFailed");
-                        log.LogWarning(ex, "Subtitle extraction failed: {Title} [{File}]", title, Path.GetFileName(group.Key));
-                        continue;
+                        var args = new List<string> { "-nostdin", "-v", "error", "-i", group.Key };
+                        foreach (var input in groupInputs)
+                        {
+                            args.AddRange(["-map", input.Stream.IsExternal ? "0:s:0" : $"0:{input.Stream.Index}",
+                                "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, Output(work, input)]);
+                        }
+                        try { await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromHours(2)).ConfigureAwait(false); }
+                        catch (Exception ex) when (IsScanError(ex))
+                        {
+                            foreach (var input in groupInputs) AddIssue(input.Stream, "scanFailed");
+                            log.LogWarning(ex, "Subtitle extraction failed: {Title} [{File}]", title, Path.GetFileName(group.Key));
+                            continue;
+                        }
+                        foreach (var input in groupInputs)
+                        {
+                            try
+                            {
+                                var extracted = Output(work, input);
+                                var parsed = input.Format switch
+                                {
+                                    "ass" => Recognition.Ass(await File.ReadAllLinesAsync(extracted, ct).ConfigureAwait(false)),
+                                    _ => (Recognition.Srt(await File.ReadAllTextAsync(extracted, ct).ConfigureAwait(false)).ToList(), AssEffects.None),
+                                };
+                                extractedResults[input.Stream.Index] = parsed;
+                            }
+                            catch (Exception ex) when (IsScanError(ex))
+                            {
+                                AddIssue(input.Stream, "scanFailed");
+                                log.LogWarning(ex, "Subtitle recognition failed: {Title} track {Track}", title, input.Stream.Index);
+                            }
+                        }
                     }
-                    foreach (var input in group)
+
+                    foreach (var input in groupInputs)
                     {
                         var stream = input.Stream;
+                        if (!extractedResults.TryGetValue(stream.Index, out var parsed)) continue;
                         try
                         {
-                            var extracted = Output(work, input);
-                            var (cues, effects) = input.Format switch
-                            {
-                                "ass" => Recognition.Ass(await File.ReadAllLinesAsync(extracted, ct).ConfigureAwait(false)),
-                                _ => (Recognition.Srt(await File.ReadAllTextAsync(extracted, ct).ConfigureAwait(false)).ToList(), AssEffects.None),
-                            };
-                            var (detected, languages) = await Recognition.DetectText(cues, tools, work, ct).ConfigureAwait(false);
-                            AddEdit(stream, detected, effects, languages);
+                            var (detected, languages) = await Recognition.DetectText(parsed.Cues, tools, work, ct).ConfigureAwait(false);
+                            AddEdit(stream, detected, parsed.Effects, languages);
                         }
                         catch (Exception ex) when (IsScanError(ex))
                         {
@@ -544,12 +553,10 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     private static string? BitmapRefreshReason(Input input, TrackEdit? saved, bool mkv, bool bitmapReviewAvailable, bool iso = false)
     {
         if (!IsBitmap(input) || saved is null) return null;
-        // Old ISO windows could land in the wrong clip; raw SUP windows could omit decoder state.
-        if (saved.BitmapVersion < BitmapRecognitionVersion && (iso || (input.Stream.IsExternal && input.Format == "sup")))
-            return "bitmap sampling corrected";
-        // Selectively resample unresolved Chinese results when the script-review models become available.
-        if (bitmapReviewAvailable && saved is { Reused: false, BitmapInconclusive: false, BitmapScriptReviewAttempted: false }
-            && ShouldReviewBitmapScript(saved.Language, saved.Languages)) return "Chinese script review pending";
+        // 升级至 PP-OCRv5 后，之前未得出结论或仅标“中文”未分清简繁的位图轨道会自动重扫一次。
+        if (saved.BitmapVersion < BitmapRecognitionVersion
+            && (saved.BitmapInconclusive || ShouldReviewBitmapScript(saved.Language, saved.Languages)))
+            return "PP-OCRv5 bitmap recognition upgrade";
         return CurrentBitmapResult(saved, mkv && !input.Stream.IsExternal) ? null : "bitmap evidence version changed";
     }
 
@@ -707,5 +714,74 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString())));
     }
 
+    private async Task<bool> TryExtractSampledTextAsync(
+        string mediaPath,
+        Input[] inputs,
+        (double StartSeconds, double DurationSeconds)[] windows,
+        string work,
+        Dictionary<int, (List<string> Cues, AssEffects Effects)> results,
+        CancellationToken ct)
+    {
+        for (int w = 0; w < windows.Length; w++)
+        {
+            var (start, length) = windows[w];
+            var args = new List<string>
+            {
+                "-nostdin", "-v", "error", "-copyts",
+                "-ss", start.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "-t", length.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "-i", mediaPath,
+            };
+            foreach (var input in inputs)
+            {
+                args.AddRange(["-map", $"0:{input.Stream.Index}",
+                    "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, SampleOutput(work, w, input)]);
+            }
+            try
+            {
+                await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromMinutes(3)).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsScanError(ex))
+            {
+                return false;
+            }
+        }
+
+        foreach (var input in inputs)
+        {
+            try
+            {
+                if (input.Format == "ass")
+                {
+                    var allLines = new List<string>();
+                    for (int w = 0; w < windows.Length; w++)
+                    {
+                        var file = SampleOutput(work, w, input);
+                        if (File.Exists(file))
+                            allLines.AddRange(await File.ReadAllLinesAsync(file, ct).ConfigureAwait(false));
+                    }
+                    results[input.Stream.Index] = Recognition.Ass(allLines);
+                }
+                else
+                {
+                    var allCues = new List<string>();
+                    for (int w = 0; w < windows.Length; w++)
+                    {
+                        var file = SampleOutput(work, w, input);
+                        if (File.Exists(file))
+                            allCues.AddRange(Recognition.Srt(await File.ReadAllTextAsync(file, ct).ConfigureAwait(false)));
+                    }
+                    results[input.Stream.Index] = (allCues, AssEffects.None);
+                }
+            }
+            catch (Exception ex) when (IsScanError(ex))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static string Output(string work, Input input) => Path.Combine(work, $"{input.Stream.Index}.{input.Format}");
+    private static string SampleOutput(string work, int window, Input input) => Path.Combine(work, $"w{window}_{input.Stream.Index}.{input.Format}");
 }

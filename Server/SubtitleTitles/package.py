@@ -19,13 +19,30 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 GUID = 'ee4b9a4b-740c-49f4-b4ea-72fd212fc51e'
-BEST_REVISION = 'e12c65a915945e4c28e237a9b52bc4a8f39a0cec'
-BEST_ASSETS = {
-    'chi_sim.traineddata': '4fef2d1306c8e87616d4d3e4c6c67faf5d44be3342290cf8f2f0f6e3aa7e735b',
-    'chi_tra.traineddata': '1aa60488574cafa69486d919284f079ca9b68fcc7f6ad8dc1ff1b318dfd97028',
-    'eng.traineddata': '8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba',
-    'LICENSE': 'a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9',
+
+ORT_VERSION = '1.32.0'
+ORT_ASSETS = {
+    'linux-x64': (
+        f'https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-linux-x64-{ORT_VERSION}.tgz',
+        'bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503',
+    ),
+    'linux-arm64': (
+        f'https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/onnxruntime-linux-aarch64-{ORT_VERSION}.tgz',
+        '81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939',
+    ),
 }
+
+PPOCRV5_ASSETS = {
+    'ch_PP-OCRv5_det_mobile.onnx': (
+        'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx',
+        '4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae',
+    ),
+    'ch_PP-OCRv5_rec_mobile.onnx': (
+        'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile.onnx',
+        '5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5',
+    ),
+}
+
 ARCH_TARGETS = {
     'x64': [('linux/amd64', 'linux-x64')],
     'arm64': [('linux/arm64', 'linux-arm64')],
@@ -43,18 +60,25 @@ def file_digest(path, algorithm):
         return hashlib.file_digest(stream, algorithm).hexdigest()
 
 
+def download_verified(url, dest, expected_sha256):
+    run(['curl', '-fsSL', '--retry', '3', '--max-time', '180', '-o', str(dest), url], check=True)
+    actual = file_digest(dest, hashlib.sha256)
+    if actual != expected_sha256:
+        raise ValueError(f'Checksum mismatch for {dest.name}: expected {expected_sha256}, got {actual}')
+
+
 def catalog(archive, download_base, source_name, arch):
     version = ET.parse(HERE / 'SubtitleTitles.csproj').findtext('.//Version') + '.0'
     arch_label = ARCH_LABELS[arch]
     return [{
         'guid': GUID, 'name': 'mReel Media Inspector', 'overview': 'mReel companion plugin for Jellyfin',
-        'description': f'Identify and optionally rename subtitle tracks, and detect Dolby Vision (FEL/MEL) on Blu-ray ISO/BDMV for mReel without changing media files. {arch_label}.',
+        'description': f'Identify and optionally rename subtitle tracks (fastText + PP-OCRv5), and detect Dolby Vision (FEL/MEL) on Blu-ray ISO/BDMV for mReel without changing media files. {arch_label}.',
         'owner': 'Mafty', 'category': 'Subtitles',
         'versions': [{'version': version, 'targetAbi': '10.11.11.0',
                       'sourceUrl': f'{download_base}/{quote(archive.name)}',
                       'checksum': file_digest(archive, lambda: hashlib.md5(usedforsecurity=False)),
                       'timestamp': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                      'changelog': f'Self-contained {arch_label} installer and dashboard. Corresponding dependency sources: {download_base}/{quote(source_name)}'}],
+                      'changelog': f'Self-contained {arch_label} installer with PP-OCRv5 bitmap OCR and dashboard. Corresponding dependency sources: {download_base}/{quote(source_name)}'}],
     }]
 
 
@@ -87,23 +111,28 @@ def main():
     with TemporaryDirectory(prefix='package-', dir=output) as tmp:
         stage = Path(tmp)
         shutil.copyfile(builder_ca_bundle(), stage / 'builder-ca.pem')
-        ffmpeg_source = stage / 'ffmpeg-7.1.3.tar.xz'
-        run(['curl', '-fsSL', '--retry', '2', '--max-time', '60', '-o', str(ffmpeg_source),
-             'https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz'], check=True)
-        if hashlib.sha256(ffmpeg_source.read_bytes()).hexdigest() != 'f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe':
-            raise ValueError('FFmpeg source checksum mismatch')
+        download_verified(
+            'https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz',
+            stage / 'ffmpeg-7.1.3.tar.xz',
+            'f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe',
+        )
         run(['dotnet', 'build', str(HERE / 'SubtitleTitles.csproj'), '-c', 'Release', '--artifacts-path', str(ROOT / 'build/jellyfin'), '-p:NuGetAudit=false'], check=True)
 
         shared_model = stage / 'lid.176.ftz'
-        run(['curl', '-fsSL', '--retry', '2', '--max-time', '60', '-o', str(shared_model),
-             'https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz'], check=True)
-        if hashlib.sha256(shared_model.read_bytes()).hexdigest() != '8f3472cfe8738a7b6099e8e999c3cbfae0dcd15696aac7d7738a8039db603e83':
-            raise ValueError('fastText language model checksum mismatch')
-        shared_best = stage / 'shared-tessdata-best'
-        download_best_models(shared_best)
+        download_verified(
+            'https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz',
+            shared_model,
+            '8f3472cfe8738a7b6099e8e999c3cbfae0dcd15696aac7d7738a8039db603e83',
+        )
+        shared_ppocr = stage / 'shared-ppocrv5'
+        shared_ppocr.mkdir(parents=True, exist_ok=True)
+        for filename, (asset_url, digest) in PPOCRV5_ASSETS.items():
+            download_verified(asset_url, shared_ppocr / filename, digest)
 
         runtimes = []
         for platform, runtime_name in targets:
+            ort_url, ort_sha = ORT_ASSETS[runtime_name]
+            download_verified(ort_url, stage / f'onnxruntime-{runtime_name}.tgz', ort_sha)
             run(['docker', 'run', '--rm', '--platform', platform, '-v', f'{stage}:/out', '-v',
                  f'{HERE / "package-runtime.sh"}:/package-runtime.sh:ro', '-v', f'{HERE / "bitmap-ocr.cpp"}:/bitmap-ocr.cpp:ro',
                  '-v', f'{stage / "builder-ca.pem"}:/builder-ca.pem:ro',
@@ -115,7 +144,7 @@ def main():
                 'https://fasttext.cc/docs/en/language-identification.html\n'
                 'Creative Commons Attribution-ShareAlike 3.0: https://creativecommons.org/licenses/by-sa/3.0/\n',
                 encoding='utf-8')
-            install_best_models(shared_best, runtime_dir)
+            install_ppocr_models(shared_ppocr, runtime_dir)
             runtimes.append(runtime_name)
 
         dll = ROOT / 'build/jellyfin/bin/SubtitleTitles/release/Jellyfin.Plugin.MaftySubtitleTitles.dll'
@@ -141,8 +170,6 @@ def builder_ca_bundle():
 def publish_package(stage, output, archive_name, source_name, base, arch):
     manifest = stage / 'manifest.json'
     manifest.write_text(json.dumps(catalog(stage / archive_name, base, source_name, arch), indent=2) + '\n')
-    # All files are complete before publishing. Never overwrite versioned assets that
-    # an existing manifest could reference; swap the manifest last, atomically.
     published = []
     try:
         for name in (archive_name, source_name):
@@ -156,32 +183,16 @@ def publish_package(stage, output, archive_name, source_name, base, arch):
         raise
 
 
-def download_best_models(target_dir):
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    def fetch(asset):
-        filename, digest = asset
-        path = target_dir / filename
-        url = f'https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/{BEST_REVISION}/{filename}'
-        run(['curl', '-fsSL', '--retry', '2', '--max-time', '60', '-o', str(path), url], check=True)
-        with path.open('rb') as file:
-            if hashlib.file_digest(file, 'sha256').hexdigest() != digest:
-                raise ValueError(f'tessdata_best checksum mismatch: {filename}')
-
-    with ThreadPoolExecutor(max_workers=len(BEST_ASSETS)) as pool:
-        list(pool.map(fetch, BEST_ASSETS.items()))
-
-
-def install_best_models(shared_best, runtime):
-    models = runtime / 'tessdata-best'
+def install_ppocr_models(shared_ppocr, runtime):
+    models = runtime / 'ppocrv5'
     models.mkdir(exist_ok=True)
-    for filename in BEST_ASSETS:
-        source = shared_best / filename
-        destination = runtime / 'licenses/tessdata-best.txt' if filename == 'LICENSE' else models / filename
-        shutil.copyfile(source, destination)
-    (runtime / 'licenses/tessdata-best-origin.txt').write_text(
-        f'Tesseract OCR tessdata_best (unmodified Apache-2.0 models)\n'
-        f'https://github.com/tesseract-ocr/tessdata_best/tree/{BEST_REVISION}\n', encoding='utf-8')
+    for filename in PPOCRV5_ASSETS:
+        shutil.copyfile(shared_ppocr / filename, models / filename)
+    (runtime / 'licenses/ppocrv5.txt').write_text(
+        'PP-OCRv5 Mobile ONNX models (PaddleOCR / RapidOCR), Apache License 2.0\n'
+        'https://github.com/PaddlePaddle/PaddleOCR\n'
+        'https://github.com/RapidAI/RapidOCR\n',
+        encoding='utf-8')
 
 
 def build_zip(stage, archive, dll):

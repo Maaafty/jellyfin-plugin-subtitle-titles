@@ -8,8 +8,7 @@ internal readonly record struct BitmapImage(int Segment, BitmapLine[] Lines);
 
 internal sealed class BundledTools(string pluginDirectory)
 {
-    private const string FastBitmapModels = "tessdata";
-    private const string BestBitmapModels = "tessdata-best";
+    private const string BitmapModels = "ppocrv5";
     private readonly string _root = Path.Combine(pluginDirectory, "runtime", RuntimeFolder() ?? "linux-x64");
 
     internal static string? RuntimeFolder() => RuntimeFolderFor(OperatingSystem.IsLinux(), RuntimeInformation.ProcessArchitecture);
@@ -33,9 +32,9 @@ internal sealed class BundledTools(string pluginDirectory)
         && File.Exists(Path.Combine(_root, "lid.176.ftz"));
 
     internal bool BitmapAvailable => Available && File.Exists(Path.Combine(_root, "bin", "bitmap-ocr"))
-        && HasBitmapModels(FastBitmapModels);
+        && HasBitmapModels(BitmapModels);
 
-    internal bool BitmapBestModelsAvailable => HasBitmapModels(BestBitmapModels);
+    internal bool BitmapBestModelsAvailable => false;
 
     internal Task<string> Convert(string config, string input, CancellationToken ct) =>
         Run("opencc", ["-c", Path.Combine(_root, "opencc", config), "-i", input], ct);
@@ -43,26 +42,22 @@ internal sealed class BundledTools(string pluginDirectory)
     internal Task<string> PredictLanguages(string input, CancellationToken ct) =>
         Run("fasttext", ["predict-prob", Path.Combine(_root, "lid.176.ftz"), input, "1"], ct);
 
-    internal Task<BitmapImage[]> ReadBitmap(string path, int index, double seconds, string? sampleFile, CancellationToken ct)
+    internal Task<BitmapImage[]> ReadBitmap(string path, int index, double seconds, CancellationToken ct)
     {
         var track = index.ToString(CultureInfo.InvariantCulture);
         var duration = seconds.ToString(CultureInfo.InvariantCulture);
-        var models = Path.Combine(_root, FastBitmapModels);
-        return RunBitmap(sampleFile is null ? [path, track, duration, models] : [path, track, duration, models, sampleFile], ct);
+        var models = Path.Combine(_root, BitmapModels);
+        return RunBitmap([path, track, duration, models], ct);
     }
 
-    internal Task<BitmapImage[]> ReadDiscBitmap(string path, int playlist, int pid, double seconds, string? sampleFile, CancellationToken ct)
+    internal Task<BitmapImage[]> ReadDiscBitmap(string path, int playlist, int pid, double seconds, CancellationToken ct)
     {
         var title = playlist.ToString(CultureInfo.InvariantCulture);
         var track = pid.ToString(CultureInfo.InvariantCulture);
         var duration = seconds.ToString(CultureInfo.InvariantCulture);
-        var models = Path.Combine(_root, FastBitmapModels);
-        return RunBitmap(sampleFile is null ? ["--bluray", path, title, track, duration, models]
-            : ["--bluray", path, title, track, duration, models, sampleFile], ct);
+        var models = Path.Combine(_root, BitmapModels);
+        return RunBitmap(["--bluray", path, title, track, duration, models], ct);
     }
-
-    internal Task<BitmapImage[]> ReviewBitmap(string sampleFile, CancellationToken ct) =>
-        RunBitmap(["--review", sampleFile, Path.Combine(_root, BestBitmapModels)], ct);
 
     internal static BitmapImage[] ParseBitmap(string output)
     {
@@ -108,9 +103,8 @@ internal sealed class BundledTools(string pluginDirectory)
     private bool HasBitmapModels(string modelDirectory)
     {
         var directory = Path.Combine(_root, modelDirectory);
-        return File.Exists(Path.Combine(directory, "chi_sim.traineddata"))
-            && File.Exists(Path.Combine(directory, "chi_tra.traineddata"))
-            && File.Exists(Path.Combine(directory, "eng.traineddata"));
+        return File.Exists(Path.Combine(directory, "ch_PP-OCRv5_det_mobile.onnx"))
+            && File.Exists(Path.Combine(directory, "ch_PP-OCRv5_rec_mobile.onnx"));
     }
 
     private Task<string> Run(string program, string[] args, CancellationToken ct)
