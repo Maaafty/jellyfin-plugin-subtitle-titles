@@ -320,4 +320,15 @@ public sealed class SubtitleRulesTests
         }
         await Task.CompletedTask;
     }
+
+    [Fact]
+    public void SettingsHtmlMustNotUseTemplateLiteralInterpolationForJellyfinGlobalize()
+    {
+        // Jellyfin Web 的 globalize.translateHtml 会把 HTML 中的 ${...} 占位符直接剥离，页面脚本严禁使用 `${...}`。
+        using var stream = typeof(TitleRules).Assembly.GetManifestResourceStream("Jellyfin.Plugin.MaftySubtitleTitles.Settings.html");
+        Assert.NotNull(stream);
+        using var reader = new StreamReader(stream!);
+        var html = reader.ReadToEnd();
+        Assert.DoesNotContain("${", html, StringComparison.Ordinal);
+    }
 }

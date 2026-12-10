@@ -1137,7 +1137,7 @@
         const total = Math.max(0, Math.round(sec || 0));
         const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
         const pad = n => String(n).padStart(2, '0');
-        return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+        return h ? h + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s);
       };
       const formatEp = s => s.Season != null && s.Episode != null
         ? 'S' + String(s.Season).padStart(2, '0') + 'E' + String(s.Episode).padStart(2, '0') + ' · ' + s.Name
@@ -1179,12 +1179,12 @@
           if (p.IssueSources > 0) issueTitles++;
         }
         const pct = subTotal > 0 ? Math.round((subScanned / subTotal) * 100) : 100;
-        statSubValue.textContent = subTotal > 0 ? `${subScanned} / ${subTotal} (${pct}%)` : '0';
+        statSubValue.textContent = subTotal > 0 ? subScanned + ' / ' + subTotal + ' (' + pct + '%)' : '0';
         statSubMeta.textContent = t('statNoSubtitleNote');
         statFxValue.textContent = String(fxTracks);
-        statFxMeta.textContent = `${fxTitles} ${t('statEffectsTitles')}`;
-        statDiscValue.textContent = `${discScanned} / ${discTotal}`;
-        statDiscMeta.textContent = discTotal > 0 ? `${dvCount} ${t('statDvConfirmed')}` : t('statNoDiscs');
+        statFxMeta.textContent = fxTitles + ' ' + t('statEffectsTitles');
+        statDiscValue.textContent = discScanned + ' / ' + discTotal;
+        statDiscMeta.textContent = discTotal > 0 ? dvCount + ' ' + t('statDvConfirmed') : t('statNoDiscs');
         statIssueValue.textContent = String(issueTitles);
         statIssueMeta.textContent = issueTitles > 0 ? t('statHasIssues') : t('statClean');
         statIssueCard.classList.toggle('has-issue', issueTitles > 0);
@@ -1193,7 +1193,7 @@
         for (const btn of filterButtons) {
           const f = btn.dataset.filter;
           const cnt = catalog.filter(p => posterMatches(p, f)).length;
-          btn.textContent = `${t(keyMap[f])} (${cnt})`;
+          btn.textContent = t(keyMap[f]) + ' (' + cnt + ')';
           btn.classList.toggle('is-active', f === activeFilter);
         }
       };
@@ -1242,15 +1242,15 @@
           const phaseKey = 'phase_' + (tr?.Phase || cur.Phase || '');
           livePhaseBadge.textContent = copy[phaseKey] ? t(phaseKey) : (liveState.active ? t('scanningNow') : t('liveFinished'));
           if (tr && tr.Type === 'track_started') {
-            const idxText = tr.TrackIndex != null ? `#${tr.TrackIndex}` : '';
-            const codecText = tr.Codec ? ` (${tr.Codec.toUpperCase()})` : '';
-            const detailText = tr.Detail ? ` · ${tr.Detail}` : '';
-            liveTrackLine.textContent = `${t('trackProgress')} ${idxText}${codecText}${detailText}`;
+            const idxText = tr.TrackIndex != null ? '#' + tr.TrackIndex : '';
+            const codecText = tr.Codec ? ' (' + tr.Codec.toUpperCase() + ')' : '';
+            const detailText = tr.Detail ? ' · ' + tr.Detail : '';
+            liveTrackLine.textContent = t('trackProgress') + ' ' + idxText + codecText + detailText;
           } else if (tr && tr.Type === 'track_done') {
-            const idxText = tr.TrackIndex != null ? `#${tr.TrackIndex} ` : '';
+            const idxText = tr.TrackIndex != null ? '#' + tr.TrackIndex + ' ' : '';
             const res = tr.DetectedTitle || (tr.Detail && copy[tr.Detail] ? t(tr.Detail) : tr.Detail) || t(tr.Status || 'insufficient');
             const fx = tr.Effects === 'Full' ? ' · FX' : '';
-            liveTrackLine.textContent = `${t('trackProgress')} ${idxText}→ ${res}${fx}`;
+            liveTrackLine.textContent = t('trackProgress') + ' ' + idxText + '→ ' + res + fx;
           } else {
             liveTrackLine.textContent = cur.Detail || '';
           }
@@ -1258,7 +1258,7 @@
           const trackDone = tr?.TrackDone || 0;
           const itemPct = trackTotal > 0 ? Math.min(100, Math.round((trackDone / trackTotal) * 100)) : (liveState.active ? 15 : 100);
           liveItemFill.style.width = itemPct + '%';
-          liveItemPct.textContent = trackTotal > 0 ? `${trackDone} / ${trackTotal}` : '';
+          liveItemPct.textContent = trackTotal > 0 ? trackDone + ' / ' + trackTotal : '';
         } else {
           livePosterBtn.disabled = true;
           livePosterImg.hidden = true;
@@ -1275,7 +1275,7 @@
         const done = Math.min(total || liveState.doneItems, liveState.doneItems || 0);
         const overallPct = total > 0 ? Math.round((done / total) * 100) : (liveState.active ? 0 : 100);
         liveOverallLabel.textContent = t(kind === 'disc' ? 'liveOverallDisc' : 'liveOverallSub');
-        liveOverallCount.textContent = total > 0 ? `${done} / ${total} (${overallPct}%)` : `${overallPct}%`;
+        liveOverallCount.textContent = total > 0 ? done + ' / ' + total + ' (' + overallPct + '%)' : overallPct + '%';
         liveOverallFill.style.width = overallPct + '%';
 
         const frag = document.createDocumentFragment();
@@ -1297,23 +1297,23 @@
             const ok = ev.Status === 'detected' || ev.Status === 'confirmed';
             icon = ev.Status === 'failed' ? '✕' : ok ? (hasFx ? '★' : '✓') : '!';
             iconCls += ev.Status === 'failed' ? ' is-err' : hasFx ? ' is-fx' : ok ? ' is-ok' : ' is-warn';
-            const idx = ev.TrackIndex != null ? ` #${ev.TrackIndex}` : (ev.Detail ? ` ${ev.Detail}` : '');
+            const idx = ev.TrackIndex != null ? ' #' + ev.TrackIndex : (ev.Detail ? ' ' + ev.Detail : '');
             const res = ev.DetectedTitle || (ev.Detail && copy[ev.Detail] ? t(ev.Detail) : t(ev.Status || 'insufficient'));
-            summary = `${ev.Title || ''}${idx} → ${res}${hasFx ? ' · FX' : ''}`;
+            summary = (ev.Title || '') + idx + ' → ' + res + (hasFx ? ' · FX' : '');
           } else if (ev.Type === 'item_done') {
             const hasIssue = ev.SubtitleState === 'issue' || ev.DiscState === 'failed';
             icon = hasIssue ? '!' : '✓';
             iconCls += hasIssue ? ' is-warn' : ' is-ok';
             const info = ev.Detail || ev.DolbyVisionLabel || t('Completed');
-            summary = `${ev.Title || ''} · ${info}`;
+            summary = (ev.Title || '') + ' · ' + info;
           } else if (ev.Type === 'scan_started') {
             icon = '▶';
             iconCls += ' is-ok';
-            summary = `${t(ev.TaskKind === 'disc' ? 'discTask' : 'subtitleTask')} (${ev.TotalItems})`;
+            summary = t(ev.TaskKind === 'disc' ? 'discTask' : 'subtitleTask') + ' (' + ev.TotalItems + ')';
           } else if (ev.Type === 'scan_finished') {
             icon = '■';
             iconCls += ev.Status === 'Completed' ? ' is-ok' : ' is-warn';
-            summary = `${t(ev.TaskKind === 'disc' ? 'discTask' : 'subtitleTask')} · ${t(ev.Status || 'Completed')}`;
+            summary = t(ev.TaskKind === 'disc' ? 'discTask' : 'subtitleTask') + ' · ' + t(ev.Status || 'Completed');
           }
           row.append(el('span', icon, iconCls), el('span', summary, 'maftyFeedText'));
           frag.append(row);
@@ -1338,12 +1338,12 @@
         pager.hidden = pages <= 1;
         backBtn.disabled = galleryPage <= 0;
         nextBtn.disabled = galleryPage >= pages - 1;
-        pageLabel.textContent = `${t('page')} ${galleryPage + 1} / ${pages}`;
+        pageLabel.textContent = t('page') + ' ' + (galleryPage + 1) + ' / ' + pages;
         galleryStatus.textContent = catalog.length === 0
           ? t('empty')
           : filteredPosters.length === 0
             ? t('noMatches')
-            : `${filteredPosters.length} ${t('titles')}`;
+            : filteredPosters.length + ' ' + t('titles');
 
         const activeLivePosterId = liveState.active ? liveState.currentItem?.PosterId : null;
         const frag = document.createDocumentFragment();
@@ -1390,8 +1390,8 @@
           const sub = el('div', null, 'maftyPosterSub');
           const leftMeta = [poster.Year, poster.IsSeries ? t('series') : t('movie')].filter(Boolean).join(' · ');
           const rightMeta = poster.SubtitleSourcesTotal > 0
-            ? `${poster.SubtitleSourcesScanned}/${poster.SubtitleSourcesTotal}`
-            : (poster.DiscTotal > 0 ? `BD ${poster.DiscScanned}/${poster.DiscTotal}` : '—');
+            ? poster.SubtitleSourcesScanned + '/' + poster.SubtitleSourcesTotal
+            : (poster.DiscTotal > 0 ? 'BD ' + poster.DiscScanned + '/' + poster.DiscTotal : '—');
           sub.append(el('span', leftMeta), el('span', rightMeta));
           foot.append(sub);
 
@@ -1420,7 +1420,7 @@
           discStatus.textContent = t('discNoPlaylists');
           return;
         }
-        discStatus.textContent = `${editions.length} ${t('discPlaylistCount')}`;
+        discStatus.textContent = editions.length + ' ' + t('discPlaylistCount');
         const groups = [
           { title: t('discEvidenced'), items: editions.filter(e => e.Evidence !== 'candidate') },
           { title: t('discCandidates'), items: editions.filter(e => e.Evidence === 'candidate') }
@@ -1431,13 +1431,13 @@
           for (const ed of group.items) {
             const box = el('div', null, 'maftyDiscEdition');
             const top = el('div', null, 'maftyDiscEditionTop');
-            top.append(el('strong', ed.Name ? `${ed.Name} (${ed.Playlist})` : ed.Playlist));
+            top.append(el('strong', ed.Name ? ed.Name + ' (' + ed.Playlist + ')' : ed.Playlist));
             top.append(el('span', formatDuration(ed.DurationSeconds), 'maftyPill'));
             const evKey = ed.Evidence === 'authored' ? 'discAuthored' : ed.Evidence === 'navigation' ? 'discNavigation' : 'discCandidate';
             top.append(el('span', t(evKey), 'maftyPill'));
             if (ed.DolbyVision?.Status === 'confirmed') {
               const dvText = ed.DolbyVision.Profile
-                ? `DV P${ed.DolbyVision.Profile}${ed.DolbyVision.EnhancementLayer ? ' ' + ed.DolbyVision.EnhancementLayer : ''}`
+                ? 'DV P' + ed.DolbyVision.Profile + (ed.DolbyVision.EnhancementLayer ? ' ' + ed.DolbyVision.EnhancementLayer : '')
                 : 'DV';
               top.append(el('span', dvText, 'maftyPill is-dv'));
             } else if (ed.DolbyVision?.Status === 'no-enhancement-layer') {
@@ -1449,11 +1449,11 @@
             }
             box.append(top);
             const metaParts = [];
-            if (ed.Chapters > 0) metaParts.push(`${ed.Chapters} ${t('discChapters')}`);
+            if (ed.Chapters > 0) metaParts.push(ed.Chapters + ' ' + t('discChapters'));
             if (ed.AudioTracks?.length) {
               metaParts.push(ed.AudioTracks.slice(0, 4).map(a => [a.Codec, a.Channels, a.Language?.toUpperCase()].filter(Boolean).join(' ')).join(' / '));
             }
-            if (ed.SubtitleLanguages?.length) metaParts.push(`${ed.SubtitleLanguages.length} ${t('discSubtitles')}`);
+            if (ed.SubtitleLanguages?.length) metaParts.push(ed.SubtitleLanguages.length + ' ' + t('discSubtitles'));
             if (metaParts.length) box.append(el('div', metaParts.join(' · '), 'maftyDiscMeta'));
             discEditions.append(box);
           }
@@ -1470,7 +1470,7 @@
         }
         const okCount = currentTracks.filter(x => x.Status === 'detected').length;
         const fxCount = currentTracks.filter(x => x.Effects === 'Full').length;
-        detailStatus.textContent = `${okCount} / ${currentTracks.length} ${t('detected')}` + (fxCount > 0 ? ` · FX ${fxCount}` : '');
+        detailStatus.textContent = okCount + ' / ' + currentTracks.length + ' ' + t('detected') + (fxCount > 0 ? ' · FX ' + fxCount : '');
 
         const frag = document.createDocumentFragment();
         for (const tr of currentTracks) {
@@ -1490,7 +1490,7 @@
           if (tr.Reused) main.append(el('span', t('reused'), 'maftyPill'));
           body.append(main);
 
-          if (tr.Current) body.append(el('div', `${t('origPrefix')} ${tr.Current}`, 'maftyTrackOrig'));
+          if (tr.Current) body.append(el('div', t('origPrefix') + ' ' + tr.Current, 'maftyTrackOrig'));
           if (tr.Reason) {
             body.append(el('div', t(tr.Reason), 'maftyTrackReason' + (isErr ? ' is-err' : '')));
           }
@@ -1542,8 +1542,8 @@
             statusEl.textContent = t(errKey) + details(err);
           }
         };
-        if (source.DiscItemId) void load(`${resultUrl}/${source.DiscItemId}/${source.Id}/Disc`, renderDisc, discStatus, 'readDisc');
-        if (source.HasSubtitleResult) void load(`${resultUrl}/${source.Id}`, renderTracks, detailStatus, 'readTracks');
+        if (source.DiscItemId) void load(resultUrl + '/' + source.DiscItemId + '/' + source.Id + '/Disc', renderDisc, discStatus, 'readDisc');
+        if (source.HasSubtitleResult) void load(resultUrl + '/' + source.Id, renderTracks, detailStatus, 'readTracks');
       };
 
       const openDrawer = (poster, preferredSourceId) => {
@@ -1552,10 +1552,10 @@
         drawerOverlay.hidden = false;
         document.body.style.overflow = 'hidden';
 
-        drawerTitle.textContent = poster.Name + (poster.Year ? ` (${poster.Year})` : '');
+        drawerTitle.textContent = poster.Name + (poster.Year ? ' (' + poster.Year + ')' : '');
         const subBits = [poster.IsSeries ? t('series') : t('movie')];
-        if (poster.SubtitleSourcesTotal > 0) subBits.push(`${t('posterScanned')} ${poster.SubtitleSourcesScanned}/${poster.SubtitleSourcesTotal}`);
-        if (poster.EffectsTracks > 0) subBits.push(`FX ${poster.EffectsTracks}`);
+        if (poster.SubtitleSourcesTotal > 0) subBits.push(t('posterScanned') + ' ' + poster.SubtitleSourcesScanned + '/' + poster.SubtitleSourcesTotal);
+        if (poster.EffectsTracks > 0) subBits.push('FX ' + poster.EffectsTracks);
         if (poster.DolbyVisionLabel) subBits.push(poster.DolbyVisionLabel);
         drawerSub.textContent = subBits.join(' · ');
 
@@ -1647,9 +1647,9 @@
           liveState.currentTrack = ev;
           renderLiveDeck();
           if (sameId(activeSource?.Id, ev.SourceId)) {
-            const idxText = ev.TrackIndex != null ? `#${ev.TrackIndex} ` : '';
+            const idxText = ev.TrackIndex != null ? '#' + ev.TrackIndex + ' ' : '';
             const phaseKey = 'phase_' + (ev.Phase || '');
-            detailStatus.textContent = `${t('scanningNow')} ${idxText}${copy[phaseKey] ? t(phaseKey) : ''} (${ev.TrackDone}/${ev.TrackTotal || '?'})`;
+            detailStatus.textContent = t('scanningNow') + ' ' + idxText + (copy[phaseKey] ? t(phaseKey) : '') + ' (' + ev.TrackDone + '/' + (ev.TrackTotal || '?') + ')';
           }
           return;
         }
@@ -1894,9 +1894,9 @@
         const chosen = activePoster?.Sources.find(s => s.Id === sourceSelect.value);
         if (chosen) loadDetails(chosen);
       };
-      sourceScanBtn.onclick = () => activeSource && void runSourceAction(`${resultUrl}/${activeSource.Id}/Scan`, renderTracks);
+      sourceScanBtn.onclick = () => activeSource && void runSourceAction(resultUrl + '/' + activeSource.Id + '/Scan', renderTracks);
       sourceDiscScanBtn.onclick = () => activeSource?.DiscItemId
-        && void runSourceAction(`${resultUrl}/${activeSource.DiscItemId}/${activeSource.Id}/Disc/Scan`, renderDisc);
+        && void runSourceAction(resultUrl + '/' + activeSource.DiscItemId + '/' + activeSource.Id + '/Disc/Scan', renderDisc);
 
       drawerPrev.onclick = () => stepDrawer(-1);
       drawerNext.onclick = () => stepDrawer(1);
