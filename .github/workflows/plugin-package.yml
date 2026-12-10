@@ -6,8 +6,7 @@ on:
       - 'Server/SubtitleTitles/**'
       - 'Server/SubtitleTitles.Tests/**'
       - '.github/workflows/plugin-package.yml'
-    tags:
-      - 'v*'
+      - '.github/verify-ocr.sh'
   workflow_dispatch:
     inputs:
       publish_release:
@@ -49,45 +48,14 @@ jobs:
           python3 Server/SubtitleTitles/package.py "$RELEASES/v$version" --arch x64 --output release
           git archive --format=zip -o "release/mafty-subtitle-titles-$version-source.zip" HEAD Server/SubtitleTitles Server/SubtitleTitles.Tests
 
-          # 使用刚打好的运行时包做简中/繁中/英语/日语四组双语字幕图真实 OCR 验收
           mkdir -p "$RUNNER_TEMP/ocr-verify"
           unzip -q "release/mafty-subtitle-titles-$version-linux-x64.zip" -d "$RUNNER_TEMP/ocr-verify"
           chmod +x "$RUNNER_TEMP/ocr-verify/runtime/linux-x64/bin/bitmap-ocr"
           docker run --rm --platform linux/amd64 \
             -v "$RUNNER_TEMP/ocr-verify/runtime/linux-x64:/rt:ro" \
-            debian:bookworm-slim bash -euo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get -qq update
-              apt-get -yqq install --no-install-recommends python3 python3-pil fonts-noto-cjk >/dev/null
-              python3 -c '\''
-from PIL import Image, ImageDraw, ImageFont
-font_sc = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 36, index=2)
-font_tc = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 36, index=3)
-font_jp = ImageFont.truetype("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 36, index=0)
-cases = [
-    ("sc_en", font_sc, "我们必须立刻离开这里，不要回头！", font_sc, "We must leave here immediately, do not look back!"),
-    ("tc_en", font_tc, "這是一個關於時間與記憶的奇蹟故事", font_tc, "This is a miracle story about time and memory"),
-    ("sc_jp", font_sc, "今天的晚霞真美啊，明天也会放晴吧", font_jp, "今日の夕焼けは綺麗だね、明日も晴れるかな"),
-    ("tc_jp", font_tc, "歡迎來到這個充滿夢想與希望的世界", font_jp, "夢と希望に満ちたこの世界へようこそ"),
-]
-for name, f1, l1, f2, l2 in cases:
-    img = Image.new("L", (960, 128), 255)
-    d = ImageDraw.Draw(img)
-    d.text((24, 16), l1, fill=0, font=f1)
-    d.text((24, 70), l2, fill=0, font=f2)
-    img.save(f"/tmp/{name}.pgm")
-'\''
-              export LD_LIBRARY_PATH="/rt/lib"
-              for name in sc_en tc_en sc_jp tc_jp; do
-                echo "=== OCR VERIFY: $name ==="
-                out=$(/rt/bin/bitmap-ocr --image "/tmp/${name}.pgm" /rt/ppocrv5)
-                echo "$out"
-                lines=$(printf "%s\n" "$out" | grep -c . || true)
-                test "$lines" -ge 2
-              done
-            '
+            -v "$PWD/.github/verify-ocr.sh:/verify-ocr.sh:ro" \
+            debian:bookworm-slim /bin/bash /verify-ocr.sh
 
-          # 合并历史版本清单，将新版本插到最前面
           curl -fsSL --retry 3 "$RELEASES/v1.14.0/manifest.json" -o "$RUNNER_TEMP/previous-manifest.json"
           archive="mafty-subtitle-titles-$version-linux-x64.zip"
           source_tar="mafty-subtitle-titles-$version-linux-x64-dependency-sources.tar"
@@ -104,7 +72,7 @@ for name, f1, l1, f2, l2 in cases:
           path: release/
           if-no-files-found: error
       - name: Upload assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
