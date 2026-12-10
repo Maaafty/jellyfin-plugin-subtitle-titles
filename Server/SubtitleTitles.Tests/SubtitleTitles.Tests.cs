@@ -245,4 +245,69 @@ public sealed class SubtitleRulesTests
         Assert.Equal(15, cues.Count);
         Assert.Equal(AssEffects.Full, effects);
     }
+
+    [Fact]
+    public void KnownNonCjkBitmapLanguagesSkipOnlyMainstreamForeignCodes()
+    {
+        // 主流非中英日外语正常识别并映射为两位标准语言码
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("fra"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("tha"));
+        Assert.True(Recognition.ShouldSkipBitmapLanguage("ell"));
+        Assert.Equal("th", Recognition.NormalizeKnownNonCjkLanguage("tha"));
+        Assert.Equal("el", Recognition.NormalizeKnownNonCjkLanguage("ell"));
+        Assert.Equal("泰语", TitleRules.FormatTitle(Language.Unknown, "th"));
+        Assert.Equal("希腊语", TitleRules.FormatTitle(Language.Unknown, "el"));
+
+        // 中/英/日/未标注以及国内压制组常误标给粤语中字的 ace 绝不跳过
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("zho"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("eng"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("jpn"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("und"));
+        Assert.False(Recognition.ShouldSkipBitmapLanguage("ace"));
+        Assert.Null(Recognition.NormalizeKnownNonCjkLanguage("ace"));
+    }
+
+    [Fact]
+    public void DiscSubtitleProbeAllowsDummyAudioPidAndBdmvFolderRows()
+    {
+        // 模拟《信条》ISO 中的 0x1fff 占位音轨 + 《本杰明·巴顿奇事》BDMV 中 Jellyfin 缺失 TimeBase 且预填语言标签的场景
+        var ffprobeJson = """
+            {
+              "format": { "format_name": "mpegts" },
+              "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/90000", "id": "0x1011", "disposition": { "default": 0, "forced": 0, "hearing_impaired": 0 } },
+                { "index": 1, "codec_type": "audio", "codec_name": "ac3", "time_base": "1/90000", "id": "0x1fff", "disposition": { "default": 0, "forced": 0, "hearing_impaired": 0 } },
+                { "index": 2, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "time_base": "1/90000", "id": "0x1200", "disposition": { "default": 0, "forced": 0, "hearing_impaired": 0 } }
+              ]
+            }
+            """;
+        var diagnostics = "[bluray @ 0x1234] selected 00450.mpls\n";
+        DiscSubtitleProbe.Row[] rows =
+        [
+            new(0, "video", "h264", null, null, false, false, false),
+            new(1, "audio", "AC3", null, "eng", false, false, false),
+            new(2, "subtitle", "pgssub", null, "zho", false, false, false),
+        ];
+
+        var probe = DiscSubtitleProbe.Parse(ffprobeJson, diagnostics, rows);
+        Assert.Equal(450, probe.Playlist);
+        Assert.Equal(0x1200, probe.Pid(2));
+        Assert.True(probe.MatchesRows(rows));
+    }
+
+    [Fact]
+    public void DiscSubtitleProbeStillRejectsInvalidSubtitlePid()
+    {
+        var ffprobeJson = """
+            {
+              "format": { "format_name": "mpegts" },
+              "streams": [
+                { "index": 0, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "time_base": "1/90000", "id": "0x1fff", "disposition": { "default": 0, "forced": 0, "hearing_impaired": 0 } }
+              ]
+            }
+            """;
+        DiscSubtitleProbe.Row[] rows = [new(0, "subtitle", "pgssub", "1/90000", null, false, false, false)];
+        Assert.Throws<InvalidDataException>(() =>
+            DiscSubtitleProbe.Parse(ffprobeJson, "[bluray @ 0x1234] selected 00001.mpls\n", rows));
+    }
 }

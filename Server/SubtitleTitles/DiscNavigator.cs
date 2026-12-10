@@ -124,6 +124,49 @@ internal static class DiscNavigator
             ? ToEdition(parsed, null, "candidate") : null;
     }
 
+    /// <summary>
+    /// 从蓝光 ISO 或 BDMV 目录中直接读取指定播放列表（.mpls）STN_table 的 PGS 字幕 PID 与官方 ISO 639-2 语言码映射。
+    /// 零外部进程开销，用于跳过未挂载到当前播放列表的隐藏 PID，以及免 OCR 直接获取非中英日外语官方语种。
+    /// </summary>
+    internal static Dictionary<int, string?>? ReadPlaylistSubtitlePids(string path, int playlistNumber, CancellationToken ct)
+    {
+        if (playlistNumber is < 0 or > 99999) return null;
+        using var volume = DiscVolume.OpenVolume(path);
+        if (volume is null) return null;
+        var file = $"{playlistNumber:D5}.mpls";
+        var data = ReadFile(volume, PlaylistDirectory + "/" + file, BinaryLimit, ct);
+        return ParsePlaylistSubtitlePids(data, ct);
+    }
+
+    internal static Dictionary<int, string?>? ParsePlaylistSubtitlePids(ReadOnlySpan<byte> data, CancellationToken ct = default)
+    {
+        if (!Header(data, "MPLS"u8) || data.Length < 40) return null;
+        uint listAddress = U32(data, 8), markAddress = U32(data, 12), extensionAddress = U32(data, 16);
+        if (listAddress < 40 || !Section(data, listAddress, out var list) || list.Length < 6
+            || (markAddress != 0 && markAddress < listAddress + 4 + list.Length)
+            || (extensionAddress != 0 && extensionAddress < listAddress + 4 + list.Length)) return null;
+        int count = U16(list, 2);
+        list = list[6..];
+        if (count == 0 || count > list.Length / 22) return null;
+
+        var pids = new Dictionary<int, string?>();
+        bool foundStn = false;
+        for (int i = 0; i < count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!TakeRecord(ref list, out var item) || item.Length < 20) return null;
+            int stnOffset = 32;
+            if ((item[10] & 0x10) != 0)
+            {
+                if (item.Length < 34) return null;
+                stnOffset = 34 + (item[32] - 1) * 10;
+            }
+            if (stnOffset + 2 <= item.Length)
+                foundStn |= CollectStnSubtitlePids(item[stnOffset..], pids);
+        }
+        return foundStn ? pids : null;
+    }
+
     private static Edition ToEdition(Playlist playlist, string? name, string evidence) =>
         new(playlist.File, name, evidence, playlist.Ticks / (double)Clock, playlist.ContentGroup, playlist.Clips,
             playlist.Chapters, playlist.AudioTracks, playlist.SubtitleLanguages);
@@ -260,12 +303,40 @@ internal static class DiscNavigator
         subtitleLanguages = subtitles.ToArray();
     }
 
-    private static bool SkipStnStream(ref ReadOnlySpan<byte> data, out ReadOnlySpan<byte> attributes)
+    private static bool CollectStnSubtitlePids(ReadOnlySpan<byte> data, Dictionary<int, string?> pids)
     {
+        if (!TakeRecord(ref data, out var stn) || stn.Length < 14) return false;
+        int videoCount = stn[2];
+        int audioCount = stn[3];
+        int pgCount = stn[4];
+        var cursor = stn[14..];
+
+        for (int i = 0; i < videoCount + audioCount; i++)
+            if (!ReadStnStream(ref cursor, out _, out _)) return false;
+
+        for (int i = 0; i < pgCount; i++)
+        {
+            if (!ReadStnStream(ref cursor, out var entry, out var attrs)) return false;
+            if (entry.Length < 3 || entry[0] != 1) continue;
+            int pid = U16(entry, 1);
+            string? language = attrs.Length >= 4 && attrs[0] == 0x90 ? ReadLanguageCode(attrs.Slice(1, 3)) : null;
+            if (!pids.TryGetValue(pid, out var existing) || (existing is null && language is not null))
+                pids[pid] = language;
+        }
+        return true;
+    }
+
+    private static bool SkipStnStream(ref ReadOnlySpan<byte> data, out ReadOnlySpan<byte> attributes)
+        => ReadStnStream(ref data, out _, out attributes);
+
+    private static bool ReadStnStream(ref ReadOnlySpan<byte> data, out ReadOnlySpan<byte> entry, out ReadOnlySpan<byte> attributes)
+    {
+        entry = default;
         attributes = default;
         if (data.IsEmpty) return false;
         int entryLength = data[0];
         if (1 + entryLength >= data.Length) return false;
+        entry = data.Slice(1, entryLength);
         data = data[(1 + entryLength)..];
         int attrLength = data[0];
         if (1 + attrLength > data.Length) return false;

@@ -26,8 +26,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     internal const string StateDirectory = "mafty-subtitle-titles";
     internal const string TaskKey = "MaftySubtitleTitles";
     private const int BitmapEvidenceVersion = 2;
-    private const int PreviousBitmapRecognitionVersion = 6;
-    private const int BitmapRecognitionVersion = 7;
+    private const int PreviousBitmapRecognitionVersion = 7;
+    private const int BitmapRecognitionVersion = 8;
     private const int AssEffectsVersion = 2;
 
     internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null, string? SourceIssue = null);
@@ -132,13 +132,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
 
         await ScanCoordinator.WithSubtitleLockAsync(id, async () =>
         {
-            if (!File.Exists(path))
+            bool isDisc = DiscVolume.IsDisc(path);
+            if (!File.Exists(path) && !isDisc)
             {
                 if (Streams(id).Any(stream => stream.Type == MediaStreamType.Subtitle))
                     await RecordSourceIssue("fileUnavailable").ConfigureAwait(false);
                 return;
             }
-            var ticks = source.RunTimeTicks ?? (DiscVolume.IsIso(path) ? 0 : item.RunTimeTicks ?? 0);
+            var ticks = source.RunTimeTicks ?? (isDisc ? 0 : item.RunTimeTicks ?? 0);
             try
             {
                 await Scan(id, title, path, TimeSpan.FromTicks(ticks).TotalSeconds,
@@ -169,7 +170,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
 
     private static string? ReuseExclusion(Episode episode, int sourceCount, string path, int? number) => episode switch
     {
-        _ when DiscVolume.IsIso(path) => "Blu-ray ISO",
+        _ when DiscVolume.IsDisc(path) => "Blu-ray disc",
         _ when sourceCount != 1 => "multiple media sources",
         { ParentIndexNumber: not > 0 } => "not a regular season",
         { IndexNumberEnd: not null } => "multi-episode file",
@@ -206,8 +207,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                             || !File.Exists(path)
                             || !string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal)) continue;
                         var rows = Streams(id);
-                        var inputs = Inputs(rows, path, iso: false);
-                        if (inputs.Length == 0 || !CacheMatches(record, Fingerprint(path, inputs), inputs, path, iso: false)) continue;
+                        var inputs = Inputs(rows, path, disc: false);
+                        if (inputs.Length == 0 || !CacheMatches(record, Fingerprint(path, inputs), inputs, path, disc: false)) continue;
                         bool mkv = Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
                         SeasonReuse.Episode? sample = null;
                         foreach (var input in inputs)
@@ -242,15 +243,15 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         var subtitles = rows.Where(row => row.Type == MediaStreamType.Subtitle).ToArray();
         if (subtitles.Length == 0) return;
         if (!string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal)) return;
-        var iso = DiscVolume.IsIso(path);
-        var inputs = Inputs(subtitles, path, iso);
-        if (iso && !config.EnableBitmapOcr)
+        var isDisc = DiscVolume.IsDisc(path);
+        var inputs = Inputs(subtitles, path, isDisc);
+        if (isDisc && !config.EnableBitmapOcr)
         {
             await SaveRecord(recordPath, (record ?? new("", [])) with { SourceIssue = "bitmapDisabled" }, ct).ConfigureAwait(false);
             return;
         }
         DiscSubtitleProbe? disc = null;
-        if (iso)
+        if (isDisc)
         {
             if (inputs.Length == 0)
             {
@@ -258,24 +259,27 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 return;
             }
             var stamp = DiscVolume.Stamp.Read(path)
-                ?? throw new InvalidDataException("Blu-ray ISO file is unavailable");
+                ?? throw new InvalidDataException("Blu-ray disc is unavailable");
             disc = await DiscSubtitleProbe.Read(encoder.ProbePath, path, rows, ct).ConfigureAwait(false);
             if (DiscVolume.Stamp.Read(path) != stamp)
-                throw new InvalidDataException("Blu-ray ISO changed during probe");
+                throw new InvalidDataException("Blu-ray disc changed during probe");
         }
         var fingerprint = Fingerprint(path, inputs, disc);
-        bool cacheMatches = record is not null && CacheMatches(record, fingerprint, inputs, path, iso);
+        bool cacheMatches = record is not null && CacheMatches(record, fingerprint, inputs, path, isDisc);
         var cached = cacheMatches ? record!.Tracks : [];
         var tracks = inputs.Where(input => !IsBitmap(input)
-            || (config.EnableBitmapOcr && !Recognition.ShouldSkipBitmapLanguage(input.Stream.Language))).ToArray();
+            || (config.EnableBitmapOcr
+                && (disc is null || disc.IsSubtitleInPlaylist(input.Stream.Index))
+                && (disc is not null || !Recognition.ShouldSkipBitmapLanguage(input.Stream.Language)))).ToArray();
         var issues = new List<TrackIssue>();
         foreach (var stream in subtitles)
         {
             var format = SubtitleFormat(stream.Codec);
-            if (format is null || (iso && (stream.IsExternal || format != "sup"))) AddIssue(stream, "unsupported");
+            if (format is null || (isDisc && (stream.IsExternal || format != "sup"))) AddIssue(stream, "unsupported");
             else if (!inputs.Any(input => ReferenceEquals(input.Stream, stream))) AddIssue(stream, "fileUnavailable");
             else if (!config.EnableBitmapOcr && IsBitmap(format)) AddIssue(stream, "bitmapDisabled");
-            else if (IsBitmap(format) && Recognition.ShouldSkipBitmapLanguage(stream.Language)) AddIssue(stream, "bitmapLanguageSkipped");
+            else if (disc is not null && !disc.IsSubtitleInPlaylist(stream.Index)) AddIssue(stream, "discPlaylistUnused");
+            else if (disc is null && IsBitmap(format) && Recognition.ShouldSkipBitmapLanguage(stream.Language)) AddIssue(stream, "bitmapLanguageSkipped");
         }
         var episode = season != Guid.Empty ? reuse?.Begin(season, episodeNumber, path, rows) : null;
         bool mkv = Path.GetExtension(path).Equals(".mkv", StringComparison.OrdinalIgnoreCase);
@@ -289,6 +293,16 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var stream = input.Stream;
             var saved = Find(cached, stream);
             bool bitmap = IsBitmap(input);
+            // 蓝光原盘 .mpls STN_table 明确标为非中/英/日主流外语时，免 OCR 直接采用官方语言名（消除无谓耗时与证据不足）。
+            if (disc is not null && bitmap
+                && Recognition.NormalizeKnownNonCjkLanguage(disc.PlaylistLanguage(stream.Index) ?? stream.Language) is { } discForeign)
+            {
+                var discEdit = new TrackEdit(stream.Index, stream.Codec, TitleRules.FormatTitle(Language.Unknown, discForeign),
+                    Language.Unknown, AssEffects.None, Languages: discForeign, BitmapVersion: BitmapRecognitionVersion);
+                edits.Add(discEdit);
+                dirty |= discEdit != saved;
+                continue;
+            }
             var refresh = RefreshReason(input, saved, mkv);
             if (refresh is null && DirectCachedEdit(saved) is { } direct)
             {
@@ -551,8 +565,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 && stream.Index == edit.Index && stream.Codec == edit.Codec);
     }
 
-    private static bool CacheMatches(ScanRecord record, string fingerprint, Input[] inputs, string path, bool iso)
-        => record.Fingerprint == fingerprint || (!iso &&
+    private static bool CacheMatches(ScanRecord record, string fingerprint, Input[] inputs, string path, bool disc)
+        => record.Fingerprint == fingerprint || (!disc &&
             record.Fingerprint == Fingerprint(path, inputs.Where(input => !IsBitmap(input) || input.Format == "sup").ToArray()));
 
     private static string? RefreshReason(Input input, TrackEdit? saved, bool mkv)
@@ -599,10 +613,11 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         File.Move(temporary, path, overwrite: true);
     }
 
-    private static Input[] Inputs(IReadOnlyList<MediaStream> streams, string path, bool iso) => streams
-        .Where(stream => stream.Type == MediaStreamType.Subtitle && stream.Index >= 0 && (!iso || !stream.IsExternal))
+    private static Input[] Inputs(IReadOnlyList<MediaStream> streams, string path, bool disc) => streams
+        .Where(stream => stream.Type == MediaStreamType.Subtitle && stream.Index >= 0 && (!disc || !stream.IsExternal))
         .Select(stream => (Stream: stream, Path: stream.IsExternal ? ExternalPath(stream) : path, Format: SubtitleFormat(stream.Codec)))
-        .Where(row => row.Path is not null && (iso ? row.Format == "sup" : row.Format is not null) && File.Exists(row.Path))
+        .Where(row => row.Path is not null && (disc ? row.Format == "sup" : row.Format is not null)
+            && (File.Exists(row.Path) || (disc && DiscVolume.FolderRoot(row.Path) is not null)))
         .Select(row => new Input(row.Stream, row.Path!, row.Format!)).OrderBy(row => row.Stream.Index).ToArray();
 
     internal static string? SubtitleFormat(string? codec) => codec?.ToLowerInvariant() switch
@@ -632,9 +647,9 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                      ? new[] { input.Path, Path.ChangeExtension(input.Path, ".sub") } : [input.Path])
                  .Prepend(movie).Distinct(StringComparer.Ordinal))
         {
-            var file = new FileInfo(path);
-            if (!file.Exists) { text.AppendLine(path); continue; }
-            text.AppendLine($"{path}\t{file.Length}\t{file.LastWriteTimeUtc.Ticks}");
+            var stamp = DiscVolume.Stamp.Read(path);
+            if (stamp is null) { text.AppendLine(path); continue; }
+            text.AppendLine($"{path}\t{stamp.Size}\t{stamp.Modified}");
         }
         foreach (var input in inputs) text.AppendLine($"{input.Stream.Index}\t{input.Stream.Codec}\t{input.Path}");
         if (disc is not null)

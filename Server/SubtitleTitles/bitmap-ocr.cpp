@@ -191,7 +191,21 @@ int read_bluray(void* opaque, uint8_t* output, int count) {
     if (r.limits.exhausted) return AVERROR(EIO);
     const auto position = bd_tell(r.disc.get());
     if (position >= slice.end_byte) return AVERROR_EOF;
-    const auto n = bd_read(r.disc.get(), output, std::min<uint64_t>(count, slice.end_byte - position));
+    uint64_t want = std::min<uint64_t>(count, slice.end_byte - position);
+    // BDMV 目录直读时不经过 read_disc_blocks，需在此统一执行 CPU 节流与字节预算扣减。
+    if (!r.file) {
+        r.limits.pace();
+        if (r.limits.remaining <= 0 || r.limits.total <= 0) {
+            r.limits.exhausted = true;
+            return AVERROR(EIO);
+        }
+        want = std::min<uint64_t>(want, static_cast<uint64_t>(std::min(r.limits.remaining, r.limits.total)));
+    }
+    const auto n = bd_read(r.disc.get(), output, want);
+    if (!r.file && n > 0) {
+        r.limits.remaining -= n;
+        r.limits.total -= n;
+    }
     return n > 0 ? n : AVERROR(EIO);
 }
 
@@ -224,11 +238,18 @@ Input open_bluray_input(BluraySlice& slice, AVIOContext** io) {
 
 bool open_disc(BlurayReader& r, const char* path) {
     struct stat st{};
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    r.file.reset(std::fopen(path, "rb"));
-    r.disc.reset(bd_init());
-    if (!r.file || !r.disc || std::setvbuf(r.file.get(), nullptr, _IONBF, 0) != 0
-        || !bd_open_stream(r.disc.get(), &r, read_disc_blocks)) return false;
+    if (stat(path, &st) != 0) return false;
+    if (S_ISDIR(st.st_mode)) {
+        r.disc.reset(bd_open(path, nullptr));
+        if (!r.disc) return false;
+    } else if (S_ISREG(st.st_mode)) {
+        r.file.reset(std::fopen(path, "rb"));
+        r.disc.reset(bd_init());
+        if (!r.file || !r.disc || std::setvbuf(r.file.get(), nullptr, _IONBF, 0) != 0
+            || !bd_open_stream(r.disc.get(), &r, read_disc_blocks)) return false;
+    } else {
+        return false;
+    }
     const auto* info = bd_get_disc_info(r.disc.get());
     return info && info->bluray_detected && !info->aacs_detected && !info->bdplus_detected && !r.limits.exhausted;
 }
@@ -243,7 +264,7 @@ int single_playlist(const char* path, Limits& limits) {
     for (unsigned count = 0; count < 4096; ++count) {
         BD_DIRENT entry{};
         const int result = dir->read(dir.get(), &entry);
-        if (limits.exhausted || std::ferror(reader.file.get())) return 0;
+        if (limits.exhausted || (reader.file && std::ferror(reader.file.get()))) return 0;
         if (result != 0) {
             if (!name.empty()) std::puts(name.c_str());
             return 0;
@@ -734,8 +755,21 @@ struct AnimationTracker {
 
 bool is_animation_display_packet(const AVPacket* packet, AVCodecID codec_id) {
     if (!packet || !packet->data || packet->size <= 0) return false;
-    // PGS 中 0x15 为 ODS 图像对象段（清屏帧只有 PCS+END 无 ODS），精确对应有画面内容的显示帧。
-    if (codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE) return packet->data[0] == 0x15;
+    // 蓝光 M2TS/MPEG-TS 按单段拆包（ODS 段首字节直接为 0x15）；
+    // MKV 把整组 Display Set（PCS 0x16 + WDS 0x17 + PDS 0x14 + ODS 0x15 + END 0x80）合在一个包内。
+    // 按段头 [type:1][len:2BE][payload:len] 遍历，只要包含 0x15 (ODS) 即为有画面的显示帧（清屏包无 ODS）。
+    if (codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
+        size_t pos = 0;
+        const size_t size = static_cast<size_t>(packet->size);
+        while (pos + 3 <= size) {
+            const uint8_t seg_type = packet->data[pos];
+            const size_t seg_len = (static_cast<size_t>(packet->data[pos + 1]) << 8) | packet->data[pos + 2];
+            if (seg_type == 0x15) return true;
+            if (pos + 3 + seg_len > size) break;
+            pos += 3 + seg_len;
+        }
+        return false;
+    }
     return packet->size > 64;
 }
 

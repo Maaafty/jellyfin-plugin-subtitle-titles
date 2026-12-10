@@ -20,7 +20,16 @@ internal abstract class DiscVolume : IDisposable
         internal static Stamp? Read(string path)
         {
             var file = new FileInfo(path);
-            return file.Exists ? new(path, file.Length, file.LastWriteTimeUtc.Ticks) : null;
+            if (file.Exists) return new(path, file.Length, file.LastWriteTimeUtc.Ticks);
+            if (FolderRoot(path) is { } root)
+            {
+                var anchor = new FileInfo(System.IO.Path.Combine(root, "BDMV", "index.bdmv"));
+                if (!anchor.Exists) anchor = new FileInfo(System.IO.Path.Combine(root, "BDMV", "MovieObject.bdmv"));
+                if (anchor.Exists) return new(root, anchor.Length, anchor.LastWriteTimeUtc.Ticks);
+                var dir = new DirectoryInfo(root);
+                return dir.Exists ? new(root, 0, dir.LastWriteTimeUtc.Ticks) : null;
+            }
+            return null;
         }
     }
 

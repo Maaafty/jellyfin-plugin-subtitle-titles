@@ -367,7 +367,7 @@ public sealed class PreviewController(
             ?? (format is null ? "unsupported" : null);
         if (reason is not null)
         {
-            var issueStatus = reason is "bitmapDisabled" or "bitmapLanguageSkipped" or "missingDuration" or "unsupported" ? "skipped" : "failed";
+            var issueStatus = reason is "bitmapDisabled" or "bitmapLanguageSkipped" or "discPlaylistUnused" or "missingDuration" or "unsupported" ? "skipped" : "failed";
             return new Subtitle(stream.Index, codec, current, null, issueStatus, false, DescribeEffects(codec, null), reason);
         }
 
@@ -425,7 +425,7 @@ public sealed class PreviewController(
             {
                 foreach (var issue in record.Issues)
                 {
-                    if (issue.Reason is not ("bitmapDisabled" or "bitmapLanguageSkipped" or "missingDuration" or "unsupported"))
+                    if (issue.Reason is not ("bitmapDisabled" or "bitmapLanguageSkipped" or "discPlaylistUnused" or "missingDuration" or "unsupported"))
                         failedIssues++;
                 }
             }

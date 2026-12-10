@@ -67,20 +67,71 @@ internal static partial class Recognition
     }
 
     /// <summary>
-    /// 判断带明确语言标签的位图轨道是否应跳过 OCR（仅对中/英/日及未标语言轨道执行 PP-OCRv5）。
-    internal static bool ShouldSkipBitmapLanguage(string? trackLanguage)
+    /// 将明确的非中/英/日主流外语代码（ISO 639-1 / 639-2）规范化为标准两位代码；
+    /// 未知或冷门代码（如国内压制组常误标给粤语中字的 ace）返回 null，交由 PP-OCRv5 实测识别，避免误跳。
+    /// </summary>
+    internal static string? NormalizeKnownNonCjkLanguage(string? trackLanguage)
     {
-        if (string.IsNullOrWhiteSpace(trackLanguage)) return false;
+        if (string.IsNullOrWhiteSpace(trackLanguage)) return null;
         var trimmed = trackLanguage.Trim();
         int sep = trimmed.IndexOfAny(['-', '_']);
         var primary = (sep > 0 ? trimmed[..sep] : trimmed).ToLowerInvariant();
-        if (primary.Length < 2 || primary.Length > 3) return false;
-        return primary is not (
-            "und" or "zxx" or "mis" or "mul" or "unk"
-            or "zh" or "zho" or "chi" or "cmn" or "yue" or "chs" or "cht"
-            or "en" or "eng"
-            or "ja" or "jpn");
+        return primary switch
+        {
+            "fr" or "fra" or "fre" => "fr",
+            "de" or "deu" or "ger" => "de",
+            "es" or "spa" => "es",
+            "pt" or "por" => "pt",
+            "it" or "ita" => "it",
+            "ru" or "rus" => "ru",
+            "ko" or "kor" => "ko",
+            "ar" or "ara" => "ar",
+            "th" or "tha" => "th",
+            "vi" or "vie" => "vi",
+            "id" or "ind" => "id",
+            "ms" or "msa" or "may" => "ms",
+            "nl" or "nld" or "dut" => "nl",
+            "pl" or "pol" => "pl",
+            "tr" or "tur" => "tr",
+            "sv" or "swe" => "sv",
+            "no" or "nor" or "nb" or "nob" or "nn" or "nno" => "no",
+            "da" or "dan" => "da",
+            "fi" or "fin" => "fi",
+            "cs" or "ces" or "cze" => "cs",
+            "hu" or "hun" => "hu",
+            "el" or "ell" or "gre" => "el",
+            "he" or "heb" or "iw" => "he",
+            "ro" or "ron" or "rum" => "ro",
+            "uk" or "ukr" => "uk",
+            "bg" or "bul" => "bg",
+            "hr" or "hrv" => "hr",
+            "sk" or "slk" or "slo" => "sk",
+            "sl" or "slv" => "sl",
+            "sr" or "srp" => "sr",
+            "lt" or "lit" => "lt",
+            "lv" or "lav" => "lv",
+            "et" or "est" => "et",
+            "ca" or "cat" => "ca",
+            "is" or "isl" or "ice" => "is",
+            "hi" or "hin" => "hi",
+            "ta" or "tam" => "ta",
+            "te" or "tel" => "te",
+            "bn" or "ben" => "bn",
+            "fa" or "fas" or "per" => "fa",
+            "ur" or "urd" => "ur",
+            "tl" or "tgl" or "fil" => "tl",
+            "bs" or "bos" => "bs",
+            "mk" or "mkd" or "mac" => "mk",
+            "sq" or "sqi" or "alb" => "sq",
+            _ => null,
+        };
     }
+
+    /// <summary>
+    /// 判断带明确语言标签的位图轨道是否应跳过 OCR（仅跳过明确的非中/英/日主流外语，冷门/乱标代码仍走 OCR 实测）。
+    /// </summary>
+    internal static bool ShouldSkipBitmapLanguage(string? trackLanguage)
+        => NormalizeKnownNonCjkLanguage(trackLanguage) is not null;
 
     /// 判断抽样识别结果是否已足够确定（语言明确，且含中文时已区分简繁）。
     /// </summary>
