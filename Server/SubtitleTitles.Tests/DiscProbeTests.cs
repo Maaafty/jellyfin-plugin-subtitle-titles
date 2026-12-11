@@ -11,13 +11,13 @@ public sealed class DiscProbeTests
     {
         var felPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: false);
         var melViaNlqPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: true);
-        var melDisabledPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: true, includeNlq: false, melNlq: false);
+        var residualDisabledPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: true, includeNlq: false, melNlq: false);
         var headerOnlyPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: false, melNlq: false);
 
         Assert.Equal("FEL", DiscProbe.ParseRpuHeaderEnhancementLayer(felPayload));
         Assert.Equal("MEL", DiscProbe.ParseRpuHeaderEnhancementLayer(melViaNlqPayload));
-        Assert.Equal("MEL", DiscProbe.ParseRpuHeaderEnhancementLayer(melDisabledPayload));
-        // 缺少 NLQ 映射参数时证据不足，绝不误判为 FEL。
+        // disableResidual=true 或缺少 NLQ 映射参数时，缺少 Profile 7 MEL/FEL 判定证据，绝不误标增强层类型。
+        Assert.Null(DiscProbe.ParseRpuHeaderEnhancementLayer(residualDisabledPayload));
         Assert.Null(DiscProbe.ParseRpuHeaderEnhancementLayer(headerOnlyPayload));
     }
 

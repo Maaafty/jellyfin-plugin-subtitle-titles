@@ -337,8 +337,9 @@ internal static class DiscProbe
         if (!reader.TryReadBit(out bool usePrevVdrRpu)) return null;
         if (usePrevVdrRpu) return null; // 复用前帧参数，不含本帧 NLQ，继续检查下一个 RPU 包。
 
-        if (disableResidual) return "MEL";
-        if (vdrRpuProfile != 1 || !elSpatialResampling) return null;
+        // 严格按 dovi_tool 规范：Profile 7 双层流必须满足 profile=1、elSpatialResampling=true、disableResidual=false，
+        // 再依据后续 NLQ 映射参数区分 MEL/FEL；不满足前置条件或缺少 NLQ 时一律返回 null（仅报 Profile 7）。
+        if (vdrRpuProfile != 1 || !elSpatialResampling || disableResidual) return null;
 
         // 解析 rpu_data_mapping：跳过 3 通道重塑曲线，定位到末尾的 rpu_data_nlq。
         int blBits = (int)(blBitDepthMinus8 + 8);

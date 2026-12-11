@@ -36,9 +36,11 @@ public sealed class DiscNavigatorTests
         Assert.Equal(3, edition.Chapters);
 
         Assert.Equal(2, edition.AudioTracks.Length);
-        Assert.Equal(new DiscNavigator.AudioTrack("TrueHD", "7.1", "eng"), edition.AudioTracks[0]);
-        Assert.Equal(new DiscNavigator.AudioTrack("DTS-HD MA", "5.1", "jpn"), edition.AudioTracks[1]);
+        Assert.Equal(new DiscNavigator.AudioTrack("TrueHD", "7.1", "eng", 0x1100), edition.AudioTracks[0]);
+        Assert.Equal(new DiscNavigator.AudioTrack("DTS-HD MA", "5.1", "jpn", 0x1101), edition.AudioTracks[1]);
         Assert.Equal(["eng", "zho", "jpn"], edition.SubtitleLanguages);
+        Assert.NotNull(edition.SubtitlePids);
+        Assert.Equal([0x1200, 0x1201, 0x1202], edition.SubtitlePids!);
     }
 
     [Fact]
@@ -116,15 +118,17 @@ public sealed class DiscNavigatorTests
 
         // 1 条主视频流 (HEVC)
         AppendStnStream(stnBody, [0x01, 0x10, 0x11], [0x24, 0x00, 0x00]);
-        foreach (var (codec, channels, lang) in audioEntries)
+        for (int i = 0; i < audioEntries.Length; i++)
         {
+            var (codec, channels, lang) = audioEntries[i];
             byte channelByte = (byte)((channels << 4) | 0x01);
-            AppendStnStream(stnBody, [0x01, 0x11, 0x00],
+            AppendStnStream(stnBody, [0x01, 0x11, (byte)i],
                 [codec, channelByte, (byte)lang[0], (byte)lang[1], (byte)lang[2]]);
         }
-        foreach (var lang in subtitleLanguages)
+        for (int i = 0; i < subtitleLanguages.Length; i++)
         {
-            AppendStnStream(stnBody, [0x01, 0x12, 0x00],
+            var lang = subtitleLanguages[i];
+            AppendStnStream(stnBody, [0x01, 0x12, (byte)i],
                 [0x90, (byte)lang[0], (byte)lang[1], (byte)lang[2]]);
         }
 

@@ -10,9 +10,10 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
 internal static class DiscNavigator
 {
-    internal sealed record AudioTrack(string Codec, string? Channels, string? Language);
+    internal sealed record AudioTrack(string Codec, string? Channels, string? Language, int? Pid = null);
     internal sealed record Edition(string Playlist, string? Name, string Evidence, double DurationSeconds,
-        string ContentGroup, string[] Clips, int Chapters, AudioTrack[] AudioTracks, string[] SubtitleLanguages);
+        string ContentGroup, string[] Clips, int Chapters, AudioTrack[] AudioTracks, string[] SubtitleLanguages,
+        int[]? SubtitlePids = null);
 
     private const string PlaylistDirectory = "BDMV/PLAYLIST";
     private const string JarDirectory = "BDMV/JAR";
@@ -21,7 +22,7 @@ internal static class DiscNavigator
     private const int Clock = 45000;
 
     private sealed record Playlist(string File, long Ticks, string ContentGroup, string[] Clips, int Chapters,
-        bool Repeated, AudioTrack[] AudioTracks, string[] SubtitleLanguages);
+        bool Repeated, AudioTrack[] AudioTracks, string[] SubtitleLanguages, int[] SubtitlePids);
 
     private sealed class MetadataBudget(DiscVolume source) : DiscVolume
     {
@@ -169,7 +170,7 @@ internal static class DiscNavigator
 
     private static Edition ToEdition(Playlist playlist, string? name, string evidence) =>
         new(playlist.File, name, evidence, playlist.Ticks / (double)Clock, playlist.ContentGroup, playlist.Clips,
-            playlist.Chapters, playlist.AudioTracks, playlist.SubtitleLanguages);
+            playlist.Chapters, playlist.AudioTracks, playlist.SubtitleLanguages, playlist.SubtitlePids);
 
     private static Playlist? ParsePlaylist(string file, ReadOnlySpan<byte> data, Dictionary<int, string>? streams, CancellationToken ct)
     {
@@ -194,6 +195,7 @@ internal static class DiscNavigator
             HashSet<(int, uint, uint)>? intervals = count >= 4 ? [] : null;
             AudioTrack[]? audioTracks = null;
             string[]? subtitleLanguages = null;
+            int[]? subtitlePids = null;
             long ticks = 0, repeatedTicks = 0;
             for (int i = 0; i < count; i++)
             {
@@ -215,7 +217,7 @@ internal static class DiscNavigator
                 }
                 // 仅从首个含有效 STN_table 的 PlayItem 读取音轨与 PGS 字幕摘要，零外部进程开销。
                 if (audioTracks is null && stnOffset + 2 <= item.Length)
-                    ParseStnTable(item[stnOffset..], out audioTracks, out subtitleLanguages);
+                    ParseStnTable(item[stnOffset..], out audioTracks, out subtitleLanguages, out subtitlePids);
             }
             if (ticks == 0) return null;
             for (int i = 0; i < subpaths; i++)
@@ -236,7 +238,7 @@ internal static class DiscNavigator
             SHA256.HashData(keys, digest);
             int chapters = CountChapters(data, markAddress, extensionAddress, keys);
             return new(file, ticks, Convert.ToHexString(digest), clips, chapters, repeatedTicks * 2 > ticks,
-                audioTracks ?? [], subtitleLanguages ?? []);
+                audioTracks ?? [], subtitleLanguages ?? [], subtitlePids ?? []);
         }
         finally
         {
@@ -264,10 +266,12 @@ internal static class DiscNavigator
         return true;
     }
 
-    private static void ParseStnTable(ReadOnlySpan<byte> data, out AudioTrack[]? audioTracks, out string[]? subtitleLanguages)
+    private static void ParseStnTable(ReadOnlySpan<byte> data, out AudioTrack[]? audioTracks,
+        out string[]? subtitleLanguages, out int[]? subtitlePids)
     {
         audioTracks = null;
         subtitleLanguages = null;
+        subtitlePids = null;
         if (!TakeRecord(ref data, out var stn) || stn.Length < 14) return;
         int videoCount = stn[2];
         int audioCount = stn[3];
@@ -281,26 +285,31 @@ internal static class DiscNavigator
         var audio = new List<AudioTrack>(audioCount);
         for (int i = 0; i < audioCount; i++)
         {
-            if (!SkipStnStream(ref cursor, out var attrs)) return;
+            if (!ReadStnStream(ref cursor, out var entry, out var attrs)) return;
             if (attrs.Length < 5) continue;
             var codec = AudioCodecName(attrs[0]);
             if (codec is null) continue;
             var channels = AudioChannelLayout(attrs[1] >> 4);
             var language = ReadLanguageCode(attrs.Slice(2, 3));
-            audio.Add(new AudioTrack(codec, channels, language));
+            int? pid = entry.Length >= 3 && entry[0] == 1 ? U16(entry, 1) : null;
+            audio.Add(new AudioTrack(codec, channels, language, pid));
         }
 
         var subtitles = new List<string>(pgCount);
+        var pids = new List<int>(pgCount);
         for (int i = 0; i < pgCount; i++)
         {
-            if (!SkipStnStream(ref cursor, out var attrs)) return;
+            if (!ReadStnStream(ref cursor, out var entry, out var attrs)) return;
             if (attrs.Length < 4 || attrs[0] != 0x90) continue;
-            // 保留每条有效 PGS 轨位（无语言码时存空串），保证与播放器内完整字幕轨列表 1:1 对齐。
+            // 保留每条有效 PGS 轨位与精确 MPEG-TS PID，供客户端按 PID 严格匹配字幕识别结果。
+            int pid = entry.Length >= 3 && entry[0] == 1 ? U16(entry, 1) : -1;
             subtitles.Add(ReadLanguageCode(attrs.Slice(1, 3)) ?? "");
+            pids.Add(pid);
         }
 
         audioTracks = audio.ToArray();
         subtitleLanguages = subtitles.ToArray();
+        subtitlePids = pids.ToArray();
     }
 
     private static bool CollectStnSubtitlePids(ReadOnlySpan<byte> data, Dictionary<int, string?> pids)

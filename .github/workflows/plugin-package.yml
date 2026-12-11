@@ -55,7 +55,7 @@ jobs:
           source_tar="mafty-subtitle-titles-$version-linux-x64-dependency-sources.tar"
           jq -e --arg version "$version.0" --arg url "$RELEASES/v$version/$archive" \
             --arg checksum "$(md5sum "release/$archive" | cut -d' ' -f1)" --arg timestamp "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-            --arg changelog "Fix P1 reliability issues: preserve legacy TitleHistory across read-only rescans, keep untagged Blu-ray PGS subtitle slots aligned 1:1 with player tracks, attach scanned DiscPlaylist to subtitle inspection responses, include BDMV/STREAM/*.m2ts in navigation fingerprints and skip persisting empty catalogs, classify Dolby Vision Profile 7 FEL vs MEL from RPU NLQ parameters per dovi_tool, and fix OCR text-box sorting strict weak ordering. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
+            --arg changelog "Harden Blu-ray and subtitle inspection reliability: serialize per-source DiscEditionStore writes so detail views never clobber concurrent probe results, require confirmed Profile 7 NLQ parameters before reporting MEL/FEL, invalidate stale subtitle cache on replaced media or sidecar files in both metadata and preview APIs, and expose exact MPEG-TS PIDs on Blu-ray tracks and inspections. Corresponding dependency sources: $RELEASES/v$version/$source_tar" \
             'if .[0].versions[0].version == "1.17.0.0" and ([.[0].versions[].version] | index($version) | not) then
                 .[0].versions |= ([{version: $version, targetAbi: .[0].targetAbi, sourceUrl: $url, checksum: $checksum, timestamp: $timestamp, changelog: $changelog}] + .)
              else error("unexpected baseline catalog") end' "$RUNNER_TEMP/previous-manifest.json" > release/manifest.json

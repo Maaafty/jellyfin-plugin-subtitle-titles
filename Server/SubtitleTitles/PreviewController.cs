@@ -339,7 +339,11 @@ public sealed class PreviewController(
         var record = await JsonSerializer.DeserializeAsync<ScanTask.ScanRecord>(opened, cancellationToken: ct).ConfigureAwait(false);
         if (record is null) return NotFound();
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
-        return DescribeAllTracks(record, streams);
+        // 磁盘上视频或外挂字幕已替换时，不展示陈旧识别结果，回退未扫描态提示重扫。
+        var effective = ScanTask.IsRecordFresh(record, item.Path, streams, item.Path is not null && DiscVolume.IsDisc(item.Path))
+            ? record
+            : new ScanTask.ScanRecord("", []);
+        return DescribeAllTracks(effective, streams);
     }
 
     [HttpGet("{itemId:guid}/{sourceId:guid}/Disc")]

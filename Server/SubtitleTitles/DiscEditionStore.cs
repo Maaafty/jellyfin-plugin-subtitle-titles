@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -5,22 +6,25 @@ using System.Text.Json;
 
 namespace Jellyfin.Plugin.MaftySubtitleTitles;
 
-public sealed record DiscAudioTrack(string Codec, string? Channels, string? Language);
+public sealed record DiscAudioTrack(string Codec, string? Channels, string? Language, int? Pid = null);
 public sealed record DiscEdition(string Playlist, string? Name, string Evidence, double DurationSeconds, string ContentGroup,
     string Status, int? DolbyVisionProfile, string? EnhancementLayer = null, int Chapters = 0,
     DiscAudioTrack[]? AudioTracks = null, string[]? SubtitleLanguages = null,
     string? VideoCodec = null, int? Width = null, int? Height = null, double? FrameRate = null,
-    string? DynamicRange = null, string[]? ImmersiveAudio = null);
+    string? DynamicRange = null, string[]? ImmersiveAudio = null, int[]? SubtitlePids = null);
 public sealed record DiscEditionCatalog(DiscEdition[] Editions);
 
 internal sealed class DiscEditionStore(string dataPath)
 {
     internal const string StateDirectory = "mafty-disc-editions-v1";
-    private const int CurrentProbeVersion = 5;
+    private const int CurrentProbeVersion = 6;
+    private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> SourceLocks = new();
     private readonly string _folder = Path.Combine(dataPath, StateDirectory);
 
     private sealed record Probe(string Fingerprint, DiscProbe.Result Result, int Version = 1);
     private sealed record StoreDocument(string? NavigationFingerprint, DiscNavigator.Edition[]? Editions, Dictionary<string, Probe> Probes);
+
+    private static SemaphoreSlim LockFor(Guid id) => SourceLocks.GetOrAdd(id, static _ => new SemaphoreSlim(1, 1));
 
     internal async Task<DiscEditionCatalog> Describe(string path, Guid id, CancellationToken ct)
     {
@@ -39,13 +43,23 @@ internal sealed class DiscEditionStore(string dataPath)
             // 目录复制未完成时可能暂时读出空列表，不把空结果持久化以免锁死后续访问。
             if (navStamp is not null && editions.Length > 0)
             {
+                var gate = LockFor(id);
+                await gate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    await Save(id, new StoreDocument(navStamp, editions, document.Probes), ct).ConfigureAwait(false);
+                    // 在片源锁内重新读盘，合并最新的 Probes，避免并发覆盖刚完成的后台扫描结果。
+                    var latest = await Read(id, ct).ConfigureAwait(false);
+                    var merged = new StoreDocument(navStamp, editions, latest.Probes);
+                    await Save(id, merged, ct).ConfigureAwait(false);
+                    document = merged;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     // 只读展示路径下缓存落盘失败不阻断返回。
+                }
+                finally
+                {
+                    gate.Release();
                 }
             }
         }
@@ -66,8 +80,10 @@ internal sealed class DiscEditionStore(string dataPath)
         var navStamp = NavigationFingerprint(path);
         var editions = DiscNavigator.Read(volume, ct);
         var document = await Read(id, ct).ConfigureAwait(false);
-        var records = document.Probes;
-        bool changed = navStamp is not null && (document.NavigationFingerprint != navStamp || document.Editions is null);
+        var existingProbes = document.Probes;
+        var updatedProbes = new Dictionary<string, Probe>(StringComparer.Ordinal);
+        bool navChanged = navStamp is not null && editions.Length > 0
+            && (document.NavigationFingerprint != navStamp || document.Editions is null);
 
         // 优先探测全部有光盘证据的正片版本；无证据时仅探测排序最靠前的一个候选。
         var selected = editions.Where(edition => edition.Evidence != "candidate").ToArray();
@@ -76,7 +92,7 @@ internal sealed class DiscEditionStore(string dataPath)
         {
             ct.ThrowIfCancellationRequested();
             if (!TryPlaylist(edition.Playlist, out int playlist) || Fingerprint(path, edition) is not { } stamp) continue;
-            if (records.TryGetValue(edition.Playlist, out var cached) && cached.Fingerprint == stamp
+            if (existingProbes.TryGetValue(edition.Playlist, out var cached) && cached.Fingerprint == stamp
                 && cached.Result.Status != "failed"
                 && !NeedsProbeRefresh(cached))
             {
@@ -95,12 +111,27 @@ internal sealed class DiscEditionStore(string dataPath)
                 report(edition.Playlist, "source-changed", null, null);
                 continue;
             }
-            records[edition.Playlist] = new(stamp, result, CurrentProbeVersion);
-            changed = true;
+            updatedProbes[edition.Playlist] = new(stamp, result, CurrentProbeVersion);
             report(edition.Playlist, result.Status, result.Profile, result.EnhancementLayer);
         }
-        if (!changed) return;
-        await Save(id, new StoreDocument(navStamp, editions, records), ct).ConfigureAwait(false);
+        if (!navChanged && updatedProbes.Count == 0) return;
+
+        var gate = LockFor(id);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var latest = await Read(id, ct).ConfigureAwait(false);
+            var mergedProbes = new Dictionary<string, Probe>(latest.Probes, StringComparer.Ordinal);
+            foreach (var entry in updatedProbes)
+                mergedProbes[entry.Key] = entry.Value;
+            var finalNavStamp = editions.Length > 0 ? navStamp : latest.NavigationFingerprint;
+            var finalEditions = editions.Length > 0 ? editions : latest.Editions;
+            await Save(id, new StoreDocument(finalNavStamp, finalEditions, mergedProbes), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private static bool NeedsProbeRefresh(Probe cached) =>
@@ -112,12 +143,15 @@ internal sealed class DiscEditionStore(string dataPath)
     private static DiscEdition ToPublicEdition(DiscNavigator.Edition edition, DiscProbe.Result? result)
     {
         var audio = edition.AudioTracks is { Length: > 0 } tracks
-            ? tracks.Select(track => new DiscAudioTrack(track.Codec, track.Channels, track.Language)).ToArray()
+            ? tracks.Select(track => new DiscAudioTrack(track.Codec, track.Channels, track.Language, track.Pid)).ToArray()
             : null;
         var subtitles = edition.SubtitleLanguages is { Length: > 0 } langs ? langs : null;
+        var subtitlePids = edition.SubtitlePids is { Length: > 0 } pids && subtitles is not null && pids.Length == subtitles.Length
+            ? pids : null;
         return new DiscEdition(edition.Playlist, edition.Name, edition.Evidence, edition.DurationSeconds, edition.ContentGroup,
             result?.Status ?? "not-scanned", result?.Profile, result?.EnhancementLayer, edition.Chapters, audio, subtitles,
-            result?.VideoCodec, result?.Width, result?.Height, result?.FrameRate, result?.DynamicRange, result?.ImmersiveAudio);
+            result?.VideoCodec, result?.Width, result?.Height, result?.FrameRate, result?.DynamicRange, result?.ImmersiveAudio,
+            subtitlePids);
     }
 
     private async Task Save(Guid id, StoreDocument document, CancellationToken ct)
@@ -164,10 +198,10 @@ internal sealed class DiscEditionStore(string dataPath)
         if (DiscVolume.FolderRoot(path) is not { } root)
         {
             var stamp = DiscVolume.Stamp.Read(path);
-            return stamp is null ? null : FormattableString.Invariant($"iso-v2\n{stamp.Path}\n{stamp.Size}\n{stamp.Modified}");
+            return stamp is null ? null : FormattableString.Invariant($"iso-v3\n{stamp.Path}\n{stamp.Size}\n{stamp.Modified}");
         }
 
-        var fields = new StringBuilder("bdmv-v2\n").Append(root).Append('\n');
+        var fields = new StringBuilder("bdmv-v3\n").Append(root).Append('\n');
         AppendOptional(Path.Combine(root, "BDMV", "index.bdmv"));
         AppendOptional(Path.Combine(root, "BDMV", "MovieObject.bdmv"));
         AppendDirectory(Path.Combine(root, "BDMV", "PLAYLIST"), "*.mpls");

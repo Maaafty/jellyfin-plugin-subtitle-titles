@@ -30,14 +30,16 @@ public sealed class SubtitleMetadataController(
         string? SuggestedTitle,
         string? Effects,
         string? DetectedLanguages,
-        string Status);
+        string Status,
+        int? Pid = null,
+        string? OriginalLanguage = null);
 
     public sealed record InspectionCatalog(TrackInspection[] Tracks, string? DiscPlaylist = null);
 
     [HttpGet]
     public async Task<ActionResult<InspectionCatalog>> Get(Guid itemId, Guid sourceId, CancellationToken ct)
     {
-        if (!HasAccessToSource(itemId, sourceId)) return NotFound();
+        if (!TryResolveSource(itemId, sourceId, out var sourcePath, out var isDisc)) return NotFound();
         var recordPath = Path.Combine(paths.DataPath, ScanTask.StateDirectory, sourceId.ToString("N") + ".json");
         FileStream file;
         try { file = System.IO.File.OpenRead(recordPath); }
@@ -53,6 +55,9 @@ public sealed class SubtitleMetadataController(
         if (record is null || record.SourceIssue is not null) return new InspectionCatalog([]);
 
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
+        // 核对文件大小、修改时间与流表指纹，外挂字幕或视频文件被替换后立即失效回退原标题。
+        if (!ScanTask.IsRecordFresh(record, sourcePath, streams, isDisc)) return new InspectionCatalog([]);
+
         var subtitleStreams = streams.Where(s => s.Type == MediaStreamType.Subtitle).ToDictionary(s => s.Index);
         var describedAll = PreviewController.DescribeAllTracks(record, streams);
         var inspections = new List<TrackInspection>();
@@ -68,19 +73,27 @@ public sealed class SubtitleMetadataController(
                 described.DetectedTitle,
                 described.Effects,
                 track?.Languages,
-                described.Status));
+                described.Status,
+                track?.Pid,
+                stream.Language));
         }
 
         return new InspectionCatalog(inspections.ToArray(), record.DiscPlaylist);
     }
 
-    private bool HasAccessToSource(Guid itemId, Guid sourceId)
+    private bool TryResolveSource(Guid itemId, Guid sourceId, out string? sourcePath, out bool isDisc)
     {
+        sourcePath = null;
+        isDisc = false;
         if (!Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var userId) || userId == Guid.Empty
             || users.GetUserById(userId) is not { } user || !user.HasPermission(PermissionKind.EnableMediaPlayback)
             || library.GetItemById<Video>(itemId, user) is not { } item)
             return false;
         var source = item.GetMediaSources(false).FirstOrDefault(s => Guid.TryParse(s.Id, out var id) && id == sourceId);
-        return source?.Path is not null && (sourceId == itemId || library.GetItemById<Video>(sourceId, user) is not null);
+        if (source?.Path is null || (sourceId != itemId && library.GetItemById<Video>(sourceId, user) is null))
+            return false;
+        sourcePath = source.Path;
+        isDisc = DiscVolume.IsDisc(source.Path);
+        return true;
     }
 }

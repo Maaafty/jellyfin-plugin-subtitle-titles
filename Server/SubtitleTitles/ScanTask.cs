@@ -31,10 +31,11 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     private const int AssEffectsVersion = 2;
 
     internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null,
-        string? SourceIssue = null, JsonElement? TitleHistory = null, string? DiscPlaylist = null);
+        string? SourceIssue = null, JsonElement? TitleHistory = null, string? DiscPlaylist = null, string? MediaStamp = null);
     internal sealed record TrackIssue(int Index, string? Codec, string Reason);
     internal sealed record TrackEdit(int Index, string Codec, string? Proposed, Language Language, AssEffects? Effect,
-        bool Reused = false, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0, int EffectsVersion = 0);
+        bool Reused = false, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0,
+        int EffectsVersion = 0, int? Pid = null);
     private sealed record Input(MediaStream Stream, string Path, string Format);
 
     private static bool IsBitmap(Input input) => IsBitmap(input.Format);
@@ -403,6 +404,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var refresh = RefreshReason(input, saved, mkv);
             if (refresh is null && DirectCachedEdit(saved) is { } direct)
             {
+                if (disc is not null && direct.Pid != disc.Pid(stream.Index))
+                    direct = direct with { Pid = disc.Pid(stream.Index) };
                 dirty |= direct != saved;
                 edits.Add(direct);
                 cachedCount++;
@@ -466,7 +469,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                         {
                             edits.Add(new TrackEdit(input.Stream.Index, input.Stream.Codec, null,
                                 Language.Unknown, sampled.Effects, Languages: "", BitmapInconclusive: true,
-                                BitmapVersion: BitmapRecognitionVersion));
+                                BitmapVersion: BitmapRecognitionVersion, Pid: disc?.Pid(input.Stream.Index)));
                             log.LogInformation("Bitmap subtitle inconclusive: {Title} track {Track} – sampled evidence insufficient", title, input.Stream.Index);
                             ScanProgressHub.TrackDone("subtitle", posterId, id, title, fileName, input.Stream.Index,
                                 trackProgress, selected.Count, input.Stream.Codec, null, fxLabel, "insufficient");
@@ -657,13 +660,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             return itemAnnounced;
         }
         var discPlaylistName = disc is not null ? $"{disc.Playlist:D5}.mpls" : record?.DiscPlaylist;
+        var currentMediaStamp = FormatMediaStamp(path);
         var history = edits.Concat(cached.Where(edit => !edits.Any(active => active.Index == edit.Index && active.Codec == edit.Codec)
             && !issues.Any(issue => issue.Index == edit.Index && issue.Codec == edit.Codec && issue.Reason != "bitmapDisabled")))
             .OrderBy(edit => edit.Index).ToArray();
         bool issuesChanged = !issues.SequenceEqual(record?.Issues ?? []);
-        bool playlistChanged = discPlaylistName != record?.DiscPlaylist;
-        if (dirty || issuesChanged || playlistChanged)
-            await SaveRecord(recordPath, new(fingerprint, history, issues.ToArray(), null, record?.TitleHistory, discPlaylistName), ct).ConfigureAwait(false);
+        bool metaChanged = discPlaylistName != record?.DiscPlaylist || currentMediaStamp != record?.MediaStamp;
+        if (dirty || issuesChanged || metaChanged)
+            await SaveRecord(recordPath, new(fingerprint, history, issues.ToArray(), null, record?.TitleHistory, discPlaylistName, currentMediaStamp), ct).ConfigureAwait(false);
         if (episode is not null)
             for (int i = firstInspectedEdit; i < edits.Count; i++)
                 if (StreamsMatch(edits[i], rows)) episode.Observe(edits[i]);
@@ -702,7 +706,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             var proposed = TitleRules.FormatTitle(detected, languages);
             int effectsVersion = SubtitleFormat(stream.Codec) == "ass" ? AssEffectsVersion : 0;
             edits.Add(new TrackEdit(stream.Index, stream.Codec, proposed, detected, effects,
-                Languages: languages, BitmapVersion: bitmapVersion, EffectsVersion: effectsVersion));
+                Languages: languages, BitmapVersion: bitmapVersion, EffectsVersion: effectsVersion,
+                Pid: disc?.Pid(stream.Index)));
             if (bitmapVersion == 0 && selected.Count > 0)
             {
                 trackProgress++;
@@ -792,6 +797,22 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         => stream.Path is { } path && stream.Codec?.ToLowerInvariant() is ("dvdsub" or "dvd_subtitle" or "vobsub")
             && Path.GetExtension(path).Equals(".sub", StringComparison.OrdinalIgnoreCase)
             ? Path.ChangeExtension(path, ".idx") : stream.Path;
+
+    /// <summary>
+    /// 轻量核对缓存记录与当前磁盘文件是否一致（仅检查文件大小、修改时间与字幕流清单，零文件内容读取），
+    /// 防止用户替换外挂字幕或视频文件后读取接口继续返回陈旧识别结果。
+    /// </summary>
+    internal static bool IsRecordFresh(ScanRecord record, string? sourcePath, IReadOnlyList<MediaStream> streams, bool isDisc)
+    {
+        if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(record.Fingerprint)) return false;
+        if (!isDisc)
+            return Fingerprint(sourcePath, Inputs(streams, sourcePath, disc: false)) == record.Fingerprint;
+        if (record.MediaStamp is null) return true;
+        return string.Equals(FormatMediaStamp(sourcePath), record.MediaStamp, StringComparison.Ordinal);
+    }
+
+    private static string? FormatMediaStamp(string path) =>
+        DiscVolume.Stamp.Read(path) is { } s ? $"{s.Path}\t{s.Size}\t{s.Modified}" : null;
 
     private bool SourceMatches(Guid id, IReadOnlyList<MediaStream> rows, string path, DiscSubtitleProbe? disc, string fingerprint)
         => (disc is null || (string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal) && disc.MatchesRows(rows)))
