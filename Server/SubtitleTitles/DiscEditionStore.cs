@@ -37,21 +37,29 @@ internal sealed class DiscEditionStore(string dataPath)
         }
         else
         {
+            // 先取指纹再打开卷，避免打开前后的原子换盘把旧卷目录绑定到新文件指纹下。
+            var navStampBefore = NavigationFingerprint(path);
             using var volume = DiscVolume.OpenVolume(path);
             if (volume is null) return new([]);
             editions = DiscNavigator.Read(volume, ct);
-            // 目录复制未完成时可能暂时读出空列表，不把空结果持久化以免锁死后续访问。
-            if (navStamp is not null && editions.Length > 0)
+            // 目录复制未完成时可能暂时读出空列表；打开期间若文件已变更则丢弃不落盘。
+            if (navStampBefore is not null && editions.Length > 0 && NavigationFingerprint(path) == navStampBefore)
             {
                 var gate = LockFor(id);
                 await gate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    // 在片源锁内重新读盘，合并最新的 Probes，避免并发覆盖刚完成的后台扫描结果。
-                    var latest = await Read(id, ct).ConfigureAwait(false);
-                    var merged = new StoreDocument(navStamp, editions, latest.Probes);
-                    await Save(id, merged, ct).ConfigureAwait(false);
-                    document = merged;
+                    if (NavigationFingerprint(path) == navStampBefore)
+                    {
+                        var latest = await Read(id, ct).ConfigureAwait(false);
+                        var validPlaylists = editions.Select(e => e.Playlist).ToHashSet(StringComparer.Ordinal);
+                        var prunedProbes = latest.Probes
+                            .Where(kv => validPlaylists.Contains(kv.Key))
+                            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+                        var merged = new StoreDocument(navStampBefore, editions, prunedProbes);
+                        await Save(id, merged, ct).ConfigureAwait(false);
+                        document = merged;
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -75,10 +83,16 @@ internal sealed class DiscEditionStore(string dataPath)
 
     internal async Task Scan(string ffprobe, string path, Guid id, Action<string, string, int?, string?> report, CancellationToken ct)
     {
+        // 打开卷前先取导航指纹，提交写盘前再复核，杜绝扫描中途原子替换 ISO 把旧目录存到新盘名下。
+        var navStamp = NavigationFingerprint(path);
         using var volume = DiscVolume.OpenVolume(path);
         if (volume is null) { report("—", "file-unavailable", null, null); return; }
-        var navStamp = NavigationFingerprint(path);
         var editions = DiscNavigator.Read(volume, ct);
+        if (navStamp is not null && NavigationFingerprint(path) != navStamp)
+        {
+            report("—", "source-changed", null, null);
+            return;
+        }
         var document = await Read(id, ct).ConfigureAwait(false);
         var existingProbes = document.Probes;
         var updatedProbes = new Dictionary<string, Probe>(StringComparer.Ordinal);
@@ -120,10 +134,30 @@ internal sealed class DiscEditionStore(string dataPath)
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // 提交前再次核对光盘指纹，若期间被替换则放弃落盘本次旧导航结果。
+            if (navStamp is not null && NavigationFingerprint(path) != navStamp)
+            {
+                report("—", "source-changed", null, null);
+                return;
+            }
             var latest = await Read(id, ct).ConfigureAwait(false);
-            var mergedProbes = new Dictionary<string, Probe>(latest.Probes, StringComparer.Ordinal);
-            foreach (var entry in updatedProbes)
+            var validFingerprints = editions.Length > 0
+                ? editions.ToDictionary(e => e.Playlist, e => Fingerprint(path, e), StringComparer.Ordinal)
+                : null;
+            var mergedProbes = new Dictionary<string, Probe>(StringComparer.Ordinal);
+            foreach (var entry in latest.Probes)
+            {
+                // 换盘重扫后仅保留当前盘仍存在且指纹一致的探测记录，防止总览残留旧盘 DV 徽标。
+                if (validFingerprints is not null
+                    && (!validFingerprints.TryGetValue(entry.Key, out var expectedFp) || expectedFp != entry.Value.Fingerprint))
+                    continue;
                 mergedProbes[entry.Key] = entry.Value;
+            }
+            foreach (var entry in updatedProbes)
+            {
+                if (validFingerprints is not null && !validFingerprints.ContainsKey(entry.Key)) continue;
+                mergedProbes[entry.Key] = entry.Value;
+            }
             var finalNavStamp = editions.Length > 0 ? navStamp : latest.NavigationFingerprint;
             var finalEditions = editions.Length > 0 ? editions : latest.Editions;
             await Save(id, new StoreDocument(finalNavStamp, finalEditions, mergedProbes), ct).ConfigureAwait(false);

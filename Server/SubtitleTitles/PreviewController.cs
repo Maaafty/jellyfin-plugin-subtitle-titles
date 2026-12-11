@@ -574,15 +574,31 @@ public sealed class PreviewController(
         {
             using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(path));
             JsonElement probes;
+            HashSet<string>? validPlaylists = null;
             if (doc.RootElement.TryGetProperty("Probes", out var wrapped) && wrapped.ValueKind == JsonValueKind.Object)
+            {
                 probes = wrapped;
+                if (doc.RootElement.TryGetProperty("Editions", out var editionsEl) && editionsEl.ValueKind == JsonValueKind.Array)
+                {
+                    validPlaylists = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var ed in editionsEl.EnumerateArray())
+                    {
+                        if (ed.TryGetProperty("Playlist", out var pl) && pl.GetString() is { Length: > 0 } name)
+                            validPlaylists.Add(name);
+                    }
+                }
+            }
             else
+            {
                 probes = doc.RootElement;
+            }
 
             string? bestDv = null;
             bool anyProbe = false, anyNoEl = false, anyFailed = false, anyUnknown = false;
             foreach (var entry in probes.EnumerateObject())
             {
+                if (validPlaylists is not null && !validPlaylists.Contains(entry.Name))
+                    continue;
                 if (entry.Value.ValueKind != JsonValueKind.Object || !entry.Value.TryGetProperty("Result", out var res))
                     continue;
                 anyProbe = true;

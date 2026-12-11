@@ -811,8 +811,13 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         return string.Equals(FormatMediaStamp(sourcePath), record.MediaStamp, StringComparison.Ordinal);
     }
 
-    private static string? FormatMediaStamp(string path) =>
-        DiscVolume.Stamp.Read(path) is { } s ? $"{s.Path}\t{s.Size}\t{s.Modified}" : null;
+    internal static string? FormatMediaStamp(string path)
+    {
+        // 目录型 BDMV 纳入全部 PLAYLIST/*.mpls 与 STREAM/*.m2ts 片段指纹，防止只替换正片 .m2ts 漏检。
+        if (DiscVolume.FolderRoot(path) is not null)
+            return DiscEditionStore.NavigationFingerprint(path);
+        return DiscVolume.Stamp.Read(path) is { } s ? $"{s.Path}\t{s.Size}\t{s.Modified}" : null;
+    }
 
     private bool SourceMatches(Guid id, IReadOnlyList<MediaStream> rows, string path, DiscSubtitleProbe? disc, string fingerprint)
         => (disc is null || (string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal) && disc.MatchesRows(rows)))
@@ -832,6 +837,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         foreach (var input in inputs) text.AppendLine($"{input.Stream.Index}\t{input.Stream.Codec}\t{input.Path}");
         if (disc is not null)
         {
+            if (DiscVolume.FolderRoot(movie) is not null && DiscEditionStore.NavigationFingerprint(movie) is { } bdmvNav)
+                text.AppendLine($"BDMV\t{bdmvNav}");
             text.AppendLine($"MPLS\t{disc.Playlist}");
             foreach (var input in inputs) text.AppendLine($"{input.Stream.Index}\t{disc.Pid(input.Stream.Index)}");
         }
