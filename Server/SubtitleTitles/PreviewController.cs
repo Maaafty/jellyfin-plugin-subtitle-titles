@@ -339,11 +339,22 @@ public sealed class PreviewController(
         var record = await JsonSerializer.DeserializeAsync<ScanTask.ScanRecord>(opened, cancellationToken: ct).ConfigureAwait(false);
         if (record is null) return NotFound();
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
-        // 磁盘上视频或外挂字幕已替换时，不展示陈旧识别结果，回退未扫描态提示重扫。
-        var effective = ScanTask.IsRecordFresh(record, item.Path, streams, item.Path is not null && DiscVolume.IsDisc(item.Path))
-            ? record
-            : new ScanTask.ScanRecord("", []);
+        var effective = ResolveEffectiveRecord(record, item.Path, streams, item.Path is not null && DiscVolume.IsDisc(item.Path));
         return DescribeAllTracks(effective, streams);
+    }
+
+    /// 校验管理页抽屉展示用的扫描记录：
+    /// 磁盘文件已替换时丢弃过期识别结果，但保留 SourceIssue 与无指纹跳过/故障原因，避免「需关注」片源点开变成无原因的「未扫描」。
+    internal static ScanTask.ScanRecord ResolveEffectiveRecord(
+        ScanTask.ScanRecord record, string? sourcePath, IReadOnlyList<MediaStream> streams, bool isDisc)
+    {
+        if (ScanTask.IsRecordFresh(record, sourcePath, streams, isDisc))
+            return record;
+        bool keepDiagnostics = record.SourceIssue is not null
+            || (string.IsNullOrEmpty(record.Fingerprint) && record.Issues is { Length: > 0 });
+        return keepDiagnostics
+            ? record with { Tracks = [] }
+            : new ScanTask.ScanRecord("", []);
     }
 
     [HttpGet("{itemId:guid}/{sourceId:guid}/Disc")]
@@ -478,7 +489,8 @@ public sealed class PreviewController(
         // 统一按识别出的语种实时生成干净语言名，确保历史缓存升级后也能立即返回纯语言标题。
         var detectedTitle = insufficient ? null : TitleRules.FormatTitle(track.Language, track.Languages);
         bool hasAnyResult = detectedTitle is not null || track.Effect == AssEffects.Full;
-        var status = insufficient || !hasAnyResult ? "insufficient" : "detected";
+        // 纯特效但无语言结论的位图轨仍标记为 detected（DetectedTitle 为 null、Effects 为 Full），确保客户端收到 FX 标记。
+        var status = hasAnyResult ? "detected" : "insufficient";
         return new Subtitle(stream.Index, codec, current, detectedTitle, status, track.Reused, DescribeEffects(codec, track.Effect), null);
     }
 

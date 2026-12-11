@@ -1223,7 +1223,8 @@
         if (cls) node.className = cls;
         return node;
       };
-      const sameId = (a, b) => Boolean(a && b) && String(a).replace(/-/g, '').toLowerCase() === String(b).replace(/-/g, '').toLowerCase();
+      const normId = id => String(id || '').replace(/-/g, '').toLowerCase();
+      const sameId = (a, b) => Boolean(a && b) && normId(a) === normId(b);
       const imageUrl = (id, width = 320) => ApiClient.getUrl('Items/' + String(id).replace(/-/g, '') + '/Images/Primary', { maxWidth: width, quality: 88 });
       livePosterImg.onerror = () => { livePosterImg.hidden = true; livePosterFallback.hidden = false; };
       drawerThumbImg.onerror = () => { drawerThumbImg.hidden = true; drawerThumbFallback.hidden = false; };
@@ -2065,11 +2066,47 @@
         }
       };
 
+      const readSelectedLibraryIds = () => [...libraries.querySelectorAll('input:checked')].map(i => i.value);
+
+      const hasUnsavedConfigChanges = ids => {
+        if (!config) return false;
+        const saved = (config.LibraryIds || []).map(normId).sort().join(',');
+        const current = ids.map(normId).sort().join(',');
+        if (saved !== current) return true;
+        if (Boolean(config.EnableBitmapOcr) !== bitmap.checked) return true;
+        if ((config.ReuseSeasonSubtitles !== false) !== reuse.checked) return true;
+        if (Boolean(config.AutoScanOnLibraryChange) !== autoScan.checked) return true;
+        return false;
+      };
+
+      const saveConfiguration = async ({ closePanel, onlyIfDirty = false } = {}) => {
+        const ids = readSelectedLibraryIds();
+        if (ids.length === 0) {
+          settingsPanel.hidden = false;
+          statusNode.textContent = t('selectLibrary');
+          resultsStatus.textContent = t('selectLibrary');
+          return false;
+        }
+        if (onlyIfDirty && !hasUnsavedConfigChanges(ids)) return true;
+        statusNode.textContent = '';
+        config.LibraryIds = ids;
+        config.EnableBitmapOcr = bitmap.checked;
+        config.ReuseSeasonSubtitles = reuse.checked;
+        config.AutoScanOnLibraryChange = autoScan.checked;
+        await ApiClient.updatePluginConfiguration(pluginId, config);
+        statusNode.textContent = t('saved');
+        if (closePanel) settingsPanel.hidden = true;
+        return true;
+      };
+
       const startScheduledTask = async key => {
         if (busy || !loaded) return;
         busy = true;
         updateTopButtons();
         try {
+          // 启动扫描前先校验媒体库非空，并在用户修改了库或扫描开关但未点保存时自动落盘生效。
+          const ok = await saveConfiguration({ closePanel: true, onlyIfDirty: true });
+          if (!ok) return;
           tasks = await readTasks();
           const task = tasks.get(key);
           if (!task) { resultsStatus.textContent = t('missingTask'); return; }
@@ -2156,19 +2193,11 @@
       $q('.maftyForm').onsubmit = async e => {
         e.preventDefault();
         if (busy || !loaded) return;
-        const ids = [...libraries.querySelectorAll('input:checked')].map(i => i.value);
-        if (ids.length === 0) { statusNode.textContent = t('selectLibrary'); return; }
         busy = true;
         updateTopButtons();
-        statusNode.textContent = '';
         try {
-          config.LibraryIds = ids;
-          config.EnableBitmapOcr = bitmap.checked;
-          config.ReuseSeasonSubtitles = reuse.checked;
-          config.AutoScanOnLibraryChange = autoScan.checked;
-          await ApiClient.updatePluginConfiguration(pluginId, config);
-          statusNode.textContent = t('saved');
-          settingsPanel.hidden = true;
+          const ok = await saveConfiguration({ closePanel: true, onlyIfDirty: false });
+          if (!ok) return;
           await refreshAll();
         } catch (err) {
           statusNode.textContent = t('saveFailed') + details(err);
@@ -2178,13 +2207,24 @@
         }
       };
 
-      $(page).one('pagehide', () => {
+      // Jellyfin SPA 切页触发 viewbeforehide / viewhide / viewdestroy，需一并清理 SSE 与全局监听防止连接泄漏。
+      const cleanupPage = () => {
+        if (!pageAlive) return;
         pageAlive = false;
         clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = null;
         if (sseAbort) { sseAbort.abort(); sseAbort = null; }
         document.removeEventListener('keydown', onKeyDown);
         document.body.style.overflow = '';
-      });
+        if (window.__maftySubtitleTitlesCleanup === cleanupPage) {
+          window.__maftySubtitleTitlesCleanup = null;
+        }
+      };
+      if (typeof window.__maftySubtitleTitlesCleanup === 'function') {
+        window.__maftySubtitleTitlesCleanup();
+      }
+      window.__maftySubtitleTitlesCleanup = cleanupPage;
+      $(page).one('viewbeforehide viewhide viewdestroy pagehide', cleanupPage);
 
       // 初始化加载配置、媒体库与首次列表，并建立 SSE 实时事件流
       try {
@@ -2193,7 +2233,8 @@
           ApiClient.getVirtualFolders()
         ]);
         config = cfg;
-        const selectedIds = new Set(cfg.LibraryIds || []);
+        // 服务端 LibraryIds 为带连字符的 Guid 字符串，虚拟目录 ItemId 为无连字符十六进制，需统一归一化比对。
+        const selectedIds = new Set((cfg.LibraryIds || []).map(normId));
         libraries.replaceChildren();
         for (const f of folders) {
           if (!f.ItemId) continue;
@@ -2202,7 +2243,7 @@
           input.setAttribute('is', 'emby-checkbox');
           input.type = 'checkbox';
           input.value = f.ItemId;
-          input.checked = selectedIds.has(f.ItemId);
+          input.checked = selectedIds.has(normId(f.ItemId));
           wrap.append(input, el('span', f.Name));
           libraries.append(wrap);
         }
