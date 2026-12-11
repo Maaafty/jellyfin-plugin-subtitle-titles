@@ -7,19 +7,24 @@ namespace Jellyfin.Plugin.MaftySubtitleTitles.Tests;
 public sealed class DiscProbeTests
 {
     [Fact]
-    public void ParseRpuHeaderDistinguishesFelAndMel()
+    public void ParseRpuHeaderDistinguishesFelAndMelViaNlq()
     {
-        var felPayload = BuildRpuHeader(elSpatialResampling: true, disableResidual: false);
-        var melPayload = BuildRpuHeader(elSpatialResampling: true, disableResidual: true);
+        var felPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: false);
+        var melViaNlqPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: true);
+        var melDisabledPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: true, includeNlq: false, melNlq: false);
+        var headerOnlyPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: false, melNlq: false);
 
         Assert.Equal("FEL", DiscProbe.ParseRpuHeaderEnhancementLayer(felPayload));
-        Assert.Equal("MEL", DiscProbe.ParseRpuHeaderEnhancementLayer(melPayload));
+        Assert.Equal("MEL", DiscProbe.ParseRpuHeaderEnhancementLayer(melViaNlqPayload));
+        Assert.Equal("MEL", DiscProbe.ParseRpuHeaderEnhancementLayer(melDisabledPayload));
+        // 缺少 NLQ 映射参数时证据不足，绝不误判为 FEL。
+        Assert.Null(DiscProbe.ParseRpuHeaderEnhancementLayer(headerOnlyPayload));
     }
 
     [Fact]
     public void ParseEnhancementLayerHandlesHexDumpAndEmulationPreventionByte()
     {
-        var felPayload = BuildRpuHeader(elSpatialResampling: true, disableResidual: false);
+        var felPayload = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: false);
         // 在数据前插入 00 00 03 防竞争字节序列以验证 RBSP 去转义逻辑。
         var annexB = new List<byte> { 0x00, 0x00, 0x00, 0x01, 0x7c, 0x01, 0x19 };
         annexB.AddRange(InsertEmulationPrevention(felPayload));
@@ -28,6 +33,40 @@ public sealed class DiscProbeTests
         var dump = FormatFfprobeHexDump(annexB.ToArray());
         Assert.True(DiscProbe.HasRpu(dump));
         Assert.Equal("FEL", DiscProbe.ParseEnhancementLayer(dump));
+    }
+
+    [Fact]
+    public void NavigationFingerprintInvalidatesWhenBdmvStreamFilesAppear()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mafty-bdmv-fp-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "BDMV", "PLAYLIST"));
+            Directory.CreateDirectory(Path.Combine(root, "BDMV", "STREAM"));
+            File.WriteAllBytes(Path.Combine(root, "BDMV", "index.bdmv"), [1, 2, 3, 4]);
+            File.WriteAllBytes(Path.Combine(root, "BDMV", "PLAYLIST", "00001.mpls"), [1, 2, 3, 4]);
+
+            var before = DiscEditionStore.NavigationFingerprint(root);
+            Assert.NotNull(before);
+
+            File.WriteAllBytes(Path.Combine(root, "BDMV", "STREAM", "00000.m2ts"), [1, 2, 3, 4, 5, 6]);
+            var after = DiscEditionStore.NavigationFingerprint(root);
+            Assert.NotNull(after);
+            Assert.NotEqual(before, after);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DiscProbeNlqHandlesMmrCurvePayload()
+    {
+        var felMmr = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: false, useMmr: true);
+        var melMmr = BuildRpuPayload(elSpatialResampling: true, disableResidual: false, includeNlq: true, melNlq: true, useMmr: true);
+        Assert.Equal("FEL", DiscProbe.ParseRpuHeaderEnhancementLayer(felMmr));
+        Assert.Equal("MEL", DiscProbe.ParseRpuHeaderEnhancementLayer(melMmr));
     }
 
     [Fact]
@@ -59,8 +98,9 @@ public sealed class DiscProbeTests
         Assert.Equal("unknown", DiscProbe.ClassifyStreams(emptyDoc.RootElement, 1)!.Status);
     }
 
-    private static byte[] BuildRpuHeader(bool elSpatialResampling, bool disableResidual)
+    private static byte[] BuildRpuPayload(bool elSpatialResampling, bool disableResidual, bool includeNlq, bool melNlq, bool useMmr = false)
     {
+        const int coeffBits = 23;
         var bits = new BitWriter();
         bits.WriteBits(2, 6);        // rpu_type = 2
         bits.WriteBits(18, 11);      // rpu_format = 18 (0x012)
@@ -69,7 +109,7 @@ public sealed class DiscProbeTests
         bits.WriteBit(true);         // vdr_seq_info_present_flag = 1
         bits.WriteBit(false);        // chroma_resampling_explicit_filter_flag = 0
         bits.WriteBits(0, 2);        // coefficient_data_type = 0 (fixed-point)
-        bits.WriteUe(23);            // coefficient_log2_denom = 23
+        bits.WriteUe(coeffBits);     // coefficient_log2_denom = 23
         bits.WriteBits(0, 2);        // vdr_rpu_normalized_idc = 0
         bits.WriteBit(false);        // bl_video_full_range_flag = 0
         bits.WriteUe(2);             // bl_bit_depth_minus8 = 2 (10-bit)
@@ -79,6 +119,66 @@ public sealed class DiscProbeTests
         bits.WriteBits(0, 3);        // reserved_zero_3bits = 0
         bits.WriteBit(elSpatialResampling);
         bits.WriteBit(disableResidual);
+        bits.WriteBit(false);        // vdr_dm_metadata_present_flag = 0
+        bits.WriteBit(false);        // use_prev_vdr_rpu_flag = 0
+
+        if (includeNlq && !disableResidual)
+        {
+            bits.WriteUe(0);         // vdr_rpu_id
+            bits.WriteUe(0);         // mapping_color_space
+            bits.WriteUe(0);         // mapping_chroma_format_idc
+            for (int cmp = 0; cmp < 3; cmp++)
+            {
+                bits.WriteUe(0);         // num_pivots_minus2 = 0 (2 pivots, 1 piece)
+                bits.WriteBits(0, 10);
+                bits.WriteBits(1023, 10);
+            }
+            bits.WriteBits(0, 3);    // nlq_method_idc = 0 (LinearDeadzone)
+            bits.WriteBits(0, 10);   // nlq_pred_pivot_value[0]
+            bits.WriteBits(1023, 10);// nlq_pred_pivot_value[1]
+            bits.WriteUe(0);         // num_x_partitions_minus1
+            bits.WriteUe(0);         // num_y_partitions_minus1
+
+            for (int cmp = 0; cmp < 3; cmp++)
+            {
+                if (useMmr && cmp > 0)
+                {
+                    bits.WriteUe(1); // mapping_idc = 1 (MMR)
+                    bits.WriteBits(0, 2); // mmr_order_minus1 = 0 (1 order)
+                    bits.WriteUe(0); // mmr_constant_int
+                    bits.WriteBits(0, coeffBits);
+                    for (int k = 0; k < 7; k++)
+                    {
+                        bits.WriteUe(0);
+                        bits.WriteBits(0, coeffBits);
+                    }
+                }
+                else
+                {
+                    bits.WriteUe(0);     // mapping_idc = 0 (Polynomial)
+                    bits.WriteUe(0);     // poly_order_minus1 = 0 (2 coefs)
+                    bits.WriteBit(false);// linear_interp_flag = 0
+                    for (int j = 0; j < 2; j++)
+                    {
+                        bits.WriteUe(0); // poly_coef_int
+                        bits.WriteBits(0, coeffBits);
+                    }
+                }
+            }
+
+            // rpu_data_nlq
+            for (int cmp = 0; cmp < 3; cmp++)
+            {
+                bits.WriteBits(melNlq ? 0u : 512u, 10); // nlq_offset
+                bits.WriteUe(1);                        // vdr_in_max_int
+                bits.WriteBits(0, coeffBits);           // vdr_in_max
+                bits.WriteUe(melNlq ? 0u : 1u);         // linear_deadzone_slope_int
+                bits.WriteBits(0, coeffBits);           // linear_deadzone_slope
+                bits.WriteUe(0);                        // linear_deadzone_threshold_int
+                bits.WriteBits(0, coeffBits);           // linear_deadzone_threshold
+            }
+        }
+
         bits.WriteBits(0, 8);        // 补足尾部字节
         return bits.ToBytes();
     }

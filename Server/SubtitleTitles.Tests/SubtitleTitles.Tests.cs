@@ -322,6 +322,98 @@ public sealed class SubtitleRulesTests
     }
 
     [Fact]
+    public void DiscProbeExtractsVideoAndImmersiveAudioSpecs()
+    {
+        const string uhdJson = """
+            [
+              {
+                "id": "0x1011",
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 3840,
+                "height": 2160,
+                "avg_frame_rate": "24000/1001",
+                "color_transfer": "smpte2084"
+              },
+              {
+                "id": "0x1100",
+                "codec_type": "audio",
+                "codec_name": "truehd",
+                "profile": "Dolby TrueHD + Dolby Atmos"
+              },
+              {
+                "id": "0x1101",
+                "codec_type": "audio",
+                "codec_name": "dts",
+                "profile": "DTS-HD MA + DTS:X"
+              }
+            ]
+            """;
+        using var uhdDoc = System.Text.Json.JsonDocument.Parse(uhdJson);
+        var uhd = DiscProbe.ClassifyStreams(uhdDoc.RootElement, 807);
+        Assert.NotNull(uhd);
+        Assert.Equal("no-enhancement-layer", uhd!.Status);
+        Assert.Equal("HEVC", uhd.VideoCodec);
+        Assert.Equal(3840, uhd.Width);
+        Assert.Equal(2160, uhd.Height);
+        Assert.Equal(23.976, uhd.FrameRate);
+        Assert.Equal("HDR10", uhd.DynamicRange);
+        Assert.NotNull(uhd.ImmersiveAudio);
+        Assert.Equal(["Dolby Atmos", "DTS:X"], uhd.ImmersiveAudio!);
+
+        const string sdrJson = """
+            [
+              {
+                "id": "0x1011",
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "24000/1001"
+              }
+            ]
+            """;
+        using var sdrDoc = System.Text.Json.JsonDocument.Parse(sdrJson);
+        var sdr = DiscProbe.ClassifyStreams(sdrDoc.RootElement, 1);
+        Assert.NotNull(sdr);
+        Assert.Equal("no-enhancement-layer", sdr!.Status);
+        Assert.Equal("H.264", sdr.VideoCodec);
+        Assert.Equal(1920, sdr.Width);
+        Assert.Equal(1080, sdr.Height);
+        Assert.Equal(23.976, sdr.FrameRate);
+        Assert.Equal("SDR", sdr.DynamicRange);
+        Assert.Null(sdr.ImmersiveAudio);
+
+        const string hdr10PlusJson = """
+            [
+              {
+                "id": "0x1011",
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 3840,
+                "height": 2160,
+                "avg_frame_rate": "24/1",
+                "color_transfer": "smpte2084",
+                "side_data_list": [{ "side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)" }]
+              },
+              {
+                "id": "0x1015",
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 1920,
+                "height": 1080
+              }
+            ]
+            """;
+        using var plusDoc = System.Text.Json.JsonDocument.Parse(hdr10PlusJson);
+        Assert.Null(DiscProbe.ClassifyStreams(plusDoc.RootElement, 800));
+        var plusSpecs = DiscProbe.ExtractSpecs(plusDoc.RootElement);
+        Assert.Equal("HDR10+", plusSpecs.DynamicRange);
+        Assert.Equal(24.0, plusSpecs.FrameRate);
+    }
+
+    [Fact]
     public void SettingsHtmlMustNotUseTemplateLiteralInterpolationForJellyfinGlobalize()
     {
         // Jellyfin Web 的 globalize.translateHtml 会把 HTML 中的 ${...} 占位符直接剥离，页面脚本严禁使用 `${...}`。
