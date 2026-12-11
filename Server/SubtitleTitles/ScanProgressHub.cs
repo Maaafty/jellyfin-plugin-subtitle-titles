@@ -13,6 +13,7 @@ public static class ScanProgressHub
     private static readonly Lock Gate = new();
     private static readonly ConcurrentDictionary<Guid, Channel<ScanEvent>> Subscribers = new();
     private static readonly LinkedList<ScanEvent> Recent = new();
+    private static readonly List<FullRunState> ActiveFullRuns = [];
     private static readonly AsyncLocal<long> CurrentRunId = new();
     private static long _sequence;
     private static long _nextRunId;
@@ -27,6 +28,17 @@ public static class ScanProgressHub
 
     /// 标识一次扫描进度作用域；全库扫描运行时，并发单源/自动增量扫描进入静默作用域不覆盖全局看板。
     internal readonly record struct RunScope(long RunId, long PreviousRunId, bool OwnsProgress);
+
+    private sealed class FullRunState(long runId, string taskKind, int totalItems)
+    {
+        public long RunId { get; } = runId;
+        public string TaskKind { get; } = taskKind;
+        public int DoneItems;
+        public int TotalItems = Math.Max(0, totalItems);
+        public ScanEvent? CurrentItem;
+        public ScanEvent? CurrentTrack;
+        public LinkedList<ScanEvent> Recent { get; } = new();
+    }
 
     public sealed record ScanEvent(
         long Seq,
@@ -100,27 +112,46 @@ public static class ScanProgressHub
         lock (Gate) return CaptureSnapshotLocked();
     }
 
+    internal static void ResetForTests()
+    {
+        CurrentRunId.Value = 0;
+        lock (Gate)
+        {
+            ActiveFullRuns.Clear();
+            Recent.Clear();
+            _activeRunId = 0;
+            _active = false;
+            _taskKind = null;
+            _doneItems = 0;
+            _totalItems = 0;
+            _currentItem = null;
+            _currentTrack = null;
+            _lastSkipTick = 0;
+        }
+    }
+
     internal static RunScope BeginFullRun(string taskKind, int totalItems)
     {
         long previous = CurrentRunId.Value;
         long runId;
-        ScanEvent ev;
+        ScanEvent? ev = null;
         lock (Gate)
         {
             runId = ++_nextRunId;
-            _activeRunId = runId;
-            _active = true;
-            _taskKind = taskKind;
-            _doneItems = 0;
-            _totalItems = Math.Max(0, totalItems);
-            _currentItem = null;
-            _currentTrack = null;
-            Recent.Clear();
-            ev = NextLocked("scan_started", taskKind, doneItems: 0, totalItems: _totalItems);
-            AddRecentLocked(ev);
+            var state = new FullRunState(runId, taskKind, totalItems);
+            ActiveFullRuns.Add(state);
+            var started = NextLocked("scan_started", taskKind, doneItems: 0, totalItems: state.TotalItems);
+            AddRecentToLocked(state.Recent, started);
+
+            // 仅当当前没有其他活跃全库扫描时接管单任务面板；已有全库任务在跑时静默排队并独立记录进度。
+            if (ActiveFullRuns.Count == 1)
+            {
+                ActivateFullRunLocked(state);
+                ev = started;
+            }
         }
         CurrentRunId.Value = runId;
-        Broadcast(ev);
+        if (ev is not null) Broadcast(ev);
         return new(runId, previous, OwnsProgress: true);
     }
 
@@ -132,7 +163,7 @@ public static class ScanProgressHub
         bool owns = false;
         lock (Gate)
         {
-            if (!_active)
+            if (!_active && ActiveFullRuns.Count == 0)
             {
                 runId = ++_nextRunId;
                 _activeRunId = runId;
@@ -161,21 +192,44 @@ public static class ScanProgressHub
     {
         CurrentRunId.Value = scope.PreviousRunId;
         if (!scope.OwnsProgress) return;
-        ScanEvent? ev = null;
+        List<ScanEvent>? toBroadcast = null;
         lock (Gate)
         {
+            RemoveFullRunLocked(scope.RunId);
             if (_activeRunId != scope.RunId) return;
-            _active = false;
-            _activeRunId = 0;
-            _doneItems = doneItems;
-            _totalItems = Math.Max(_totalItems, totalItems);
-            _currentItem = null;
-            _currentTrack = null;
-            ev = NextLocked("scan_finished", taskKind, doneItems: _doneItems, totalItems: _totalItems,
-                status: status, detail: detail);
-            AddRecentLocked(ev);
+
+            if (ActiveFullRuns.Count > 0)
+            {
+                // 仍有另一项全库扫描在运行：切回仍在运行的任务并推送接管快照，绝不置空闲。
+                var next = ActiveFullRuns[0];
+                ActivateFullRunLocked(next);
+                toBroadcast =
+                [
+                    NextLocked("scan_started", next.TaskKind, doneItems: next.DoneItems, totalItems: next.TotalItems),
+                ];
+                if (next.CurrentItem is { } itemEv)
+                    toBroadcast.Add(itemEv with { Seq = ++_sequence });
+                if (next.CurrentTrack is { } trackEv)
+                    toBroadcast.Add(trackEv with { Seq = ++_sequence });
+            }
+            else
+            {
+                _active = false;
+                _activeRunId = 0;
+                _doneItems = doneItems;
+                _totalItems = Math.Max(_totalItems, totalItems);
+                _currentItem = null;
+                _currentTrack = null;
+                var finished = NextLocked("scan_finished", taskKind, doneItems: _doneItems, totalItems: _totalItems,
+                    status: status, detail: detail);
+                AddRecentLocked(finished);
+                toBroadcast = [finished];
+            }
         }
-        if (ev is not null) Broadcast(ev);
+        if (toBroadcast is not null)
+        {
+            foreach (var ev in toBroadcast) Broadcast(ev);
+        }
     }
 
     private static bool CanEmitLocked()
@@ -184,13 +238,65 @@ public static class ScanProgressHub
         return runId == 0 || (runId > 0 && runId == _activeRunId);
     }
 
+    private static FullRunState? FindFullRunLocked(long runId)
+    {
+        if (runId <= 0) return null;
+        for (int i = 0; i < ActiveFullRuns.Count; i++)
+        {
+            if (ActiveFullRuns[i].RunId == runId) return ActiveFullRuns[i];
+        }
+        return null;
+    }
+
+    private static void RemoveFullRunLocked(long runId)
+    {
+        for (int i = 0; i < ActiveFullRuns.Count; i++)
+        {
+            if (ActiveFullRuns[i].RunId == runId)
+            {
+                ActiveFullRuns.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    private static void ActivateFullRunLocked(FullRunState state)
+    {
+        _activeRunId = state.RunId;
+        _active = true;
+        _taskKind = state.TaskKind;
+        _doneItems = state.DoneItems;
+        _totalItems = state.TotalItems;
+        _currentItem = state.CurrentItem;
+        _currentTrack = state.CurrentTrack;
+        Recent.Clear();
+        foreach (var item in state.Recent) Recent.AddLast(item);
+    }
+
     internal static void ItemStarted(string taskKind, Guid posterId, Guid sourceId, Guid? imageId,
         string title, string? file, int trackTotal, int doneItems, int totalItems, string? phase = null)
     {
         ScanEvent? ev = null;
         lock (Gate)
         {
-            if (!CanEmitLocked()) return;
+            long runId = CurrentRunId.Value;
+            var full = FindFullRunLocked(runId);
+            if (!CanEmitLocked())
+            {
+                if (full is not null)
+                {
+                    if (full.TaskKind == taskKind)
+                    {
+                        full.DoneItems = doneItems;
+                        full.TotalItems = Math.Max(full.TotalItems, totalItems);
+                    }
+                    full.CurrentItem = NextLocked("item_started", taskKind, posterId: posterId, sourceId: sourceId, imageId: imageId,
+                        title: title, file: file, doneItems: doneItems, totalItems: Math.Max(full.TotalItems, totalItems),
+                        trackDone: 0, trackTotal: trackTotal, phase: phase);
+                    full.CurrentTrack = null;
+                }
+                return;
+            }
             if (_active && _taskKind == taskKind)
             {
                 _doneItems = doneItems;
@@ -201,6 +307,16 @@ public static class ScanProgressHub
                 trackDone: 0, trackTotal: trackTotal, phase: phase);
             _currentItem = ev;
             _currentTrack = null;
+            if (full is not null)
+            {
+                if (full.TaskKind == taskKind)
+                {
+                    full.DoneItems = _doneItems;
+                    full.TotalItems = _totalItems;
+                }
+                full.CurrentItem = ev;
+                full.CurrentTrack = null;
+            }
         }
         if (ev is not null) Broadcast(ev);
     }
@@ -211,13 +327,27 @@ public static class ScanProgressHub
         ScanEvent? ev = null;
         lock (Gate)
         {
-            if (!CanEmitLocked()) return;
+            long runId = CurrentRunId.Value;
+            var full = FindFullRunLocked(runId);
+            if (!CanEmitLocked())
+            {
+                if (full is not null)
+                {
+                    full.CurrentTrack = NextLocked("track_started", taskKind, posterId: posterId, sourceId: sourceId,
+                        imageId: full.CurrentItem?.ImageId, title: title, file: file,
+                        doneItems: full.DoneItems, totalItems: full.TotalItems,
+                        trackIndex: trackIndex, trackDone: trackDone, trackTotal: trackTotal,
+                        codec: codec, phase: phase, detail: detail);
+                }
+                return;
+            }
             ev = NextLocked("track_started", taskKind, posterId: posterId, sourceId: sourceId,
                 imageId: _currentItem?.ImageId, title: title, file: file,
                 doneItems: _doneItems, totalItems: _totalItems,
                 trackIndex: trackIndex, trackDone: trackDone, trackTotal: trackTotal,
                 codec: codec, phase: phase, detail: detail);
             _currentTrack = ev;
+            if (full is not null) full.CurrentTrack = ev;
         }
         if (ev is not null) Broadcast(ev);
     }
@@ -229,7 +359,23 @@ public static class ScanProgressHub
         ScanEvent? ev = null;
         lock (Gate)
         {
-            if (!CanEmitLocked()) return;
+            long runId = CurrentRunId.Value;
+            var full = FindFullRunLocked(runId);
+            if (!CanEmitLocked())
+            {
+                if (full is not null)
+                {
+                    var bgEv = NextLocked("track_done", taskKind, posterId: posterId, sourceId: sourceId,
+                        imageId: full.CurrentItem?.ImageId, title: title, file: file,
+                        doneItems: full.DoneItems, totalItems: full.TotalItems,
+                        trackIndex: trackIndex, trackDone: trackDone, trackTotal: trackTotal,
+                        codec: codec, detectedTitle: detectedTitle, effects: effects, status: status,
+                        reused: reused, detail: detail);
+                    full.CurrentTrack = bgEv;
+                    AddRecentToLocked(full.Recent, bgEv);
+                }
+                return;
+            }
             ev = NextLocked("track_done", taskKind, posterId: posterId, sourceId: sourceId,
                 imageId: _currentItem?.ImageId, title: title, file: file,
                 doneItems: _doneItems, totalItems: _totalItems,
@@ -238,6 +384,11 @@ public static class ScanProgressHub
                 reused: reused, detail: detail);
             _currentTrack = ev;
             AddRecentLocked(ev);
+            if (full is not null)
+            {
+                full.CurrentTrack = ev;
+                AddRecentToLocked(full.Recent, ev);
+            }
         }
         if (ev is not null) Broadcast(ev);
     }
@@ -251,7 +402,31 @@ public static class ScanProgressHub
         ScanEvent? ev = null;
         lock (Gate)
         {
-            if (!CanEmitLocked()) return;
+            long runId = CurrentRunId.Value;
+            var full = FindFullRunLocked(runId);
+            if (!CanEmitLocked())
+            {
+                if (full is not null)
+                {
+                    if (full.TaskKind == taskKind)
+                    {
+                        full.DoneItems = doneItems;
+                        full.TotalItems = Math.Max(full.TotalItems, totalItems);
+                    }
+                    var bgEv = NextLocked("item_done", taskKind, posterId: posterId, sourceId: sourceId, imageId: imageId,
+                        title: title, file: file, doneItems: doneItems, totalItems: Math.Max(full.TotalItems, totalItems),
+                        detectedCount: detectedCount, effectsCount: effectsCount, issueCount: issueCount,
+                        subtitleState: subtitleState, discState: discState, dolbyVisionLabel: dolbyVisionLabel,
+                        detail: detail);
+                    if (full.CurrentItem?.SourceId == sourceId)
+                    {
+                        full.CurrentItem = bgEv;
+                        full.CurrentTrack = null;
+                    }
+                    if (recordInFeed) AddRecentToLocked(full.Recent, bgEv);
+                }
+                return;
+            }
             if (_active && _taskKind == taskKind)
             {
                 _doneItems = doneItems;
@@ -268,6 +443,20 @@ public static class ScanProgressHub
                 _currentTrack = null;
             }
             if (recordInFeed) AddRecentLocked(ev);
+            if (full is not null)
+            {
+                if (full.TaskKind == taskKind)
+                {
+                    full.DoneItems = _doneItems;
+                    full.TotalItems = _totalItems;
+                }
+                if (full.CurrentItem?.SourceId == sourceId)
+                {
+                    full.CurrentItem = ev;
+                    full.CurrentTrack = null;
+                }
+                if (recordInFeed) AddRecentToLocked(full.Recent, ev);
+            }
         }
         if (ev is not null) Broadcast(ev);
     }
@@ -281,9 +470,25 @@ public static class ScanProgressHub
         ScanEvent? ev = null;
         lock (Gate)
         {
-            if (!CanEmitLocked() || !_active || _taskKind != taskKind) return;
+            long runId = CurrentRunId.Value;
+            var full = FindFullRunLocked(runId);
+            if (!CanEmitLocked())
+            {
+                if (full is not null && full.TaskKind == taskKind)
+                {
+                    full.DoneItems = doneItems;
+                    full.TotalItems = Math.Max(full.TotalItems, totalItems);
+                }
+                return;
+            }
+            if (!_active || _taskKind != taskKind) return;
             _doneItems = doneItems;
             _totalItems = Math.Max(_totalItems, totalItems);
+            if (full is not null && full.TaskKind == taskKind)
+            {
+                full.DoneItems = _doneItems;
+                full.TotalItems = _totalItems;
+            }
             if (now - _lastSkipTick < 120 && doneItems < _totalItems) return;
             _lastSkipTick = now;
             ev = NextLocked("progress", taskKind, doneItems: _doneItems, totalItems: _totalItems);
@@ -300,10 +505,12 @@ public static class ScanProgressHub
         _currentTrack,
         Recent.ToArray());
 
-    private static void AddRecentLocked(ScanEvent ev)
+    private static void AddRecentLocked(ScanEvent ev) => AddRecentToLocked(Recent, ev);
+
+    private static void AddRecentToLocked(LinkedList<ScanEvent> target, ScanEvent ev)
     {
-        Recent.AddFirst(ev);
-        while (Recent.Count > MaxRecentEvents) Recent.RemoveLast();
+        target.AddFirst(ev);
+        while (target.Count > MaxRecentEvents) target.RemoveLast();
     }
 
     private static ScanEvent NextLocked(

@@ -26,6 +26,8 @@ internal sealed class DiscEditionStore(string dataPath)
 
     private static SemaphoreSlim LockFor(Guid id) => SourceLocks.GetOrAdd(id, static _ => new SemaphoreSlim(1, 1));
 
+    internal readonly record struct OverviewSummary(bool HasResult, string State, string? DolbyVisionLabel);
+
     internal async Task<DiscEditionCatalog> Describe(string path, Guid id, CancellationToken ct)
     {
         var document = await Read(id, ct).ConfigureAwait(false);
@@ -52,9 +54,12 @@ internal sealed class DiscEditionStore(string dataPath)
                     if (NavigationFingerprint(path) == navStampBefore)
                     {
                         var latest = await Read(id, ct).ConfigureAwait(false);
-                        var validPlaylists = editions.Select(e => e.Playlist).ToHashSet(StringComparer.Ordinal);
+                        // 仅保留与当前盘播放列表及文件指纹均一致的探针，防止同路径换盘且同名 00800.mpls 继承旧盘 DV 结果。
+                        var validFingerprints = editions.ToDictionary(e => e.Playlist, e => Fingerprint(path, e), StringComparer.Ordinal);
                         var prunedProbes = latest.Probes
-                            .Where(kv => validPlaylists.Contains(kv.Key))
+                            .Where(kv => validFingerprints.TryGetValue(kv.Key, out var expectedFp)
+                                && !string.IsNullOrEmpty(expectedFp)
+                                && string.Equals(expectedFp, kv.Value.Fingerprint, StringComparison.Ordinal))
                             .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
                         var merged = new StoreDocument(navStampBefore, editions, prunedProbes);
                         await Save(id, merged, ct).ConfigureAwait(false);
@@ -81,7 +86,15 @@ internal sealed class DiscEditionStore(string dataPath)
         }).ToArray());
     }
 
-    internal async Task Scan(string ffprobe, string path, Guid id, Action<string, string, int?, string?> report, CancellationToken ct)
+    internal Task Scan(string ffprobe, string path, Guid id, Action<string, string, int?, string?> report, CancellationToken ct)
+        => Scan(path, id, report, (discPath, playlist, token) => DiscProbe.InspectPlaylist(ffprobe, discPath, playlist, token), ct);
+
+    internal async Task Scan(
+        string path,
+        Guid id,
+        Action<string, string, int?, string?> report,
+        Func<string, int, CancellationToken, Task<DiscProbe.Result>> inspectPlaylist,
+        CancellationToken ct)
     {
         // 打开卷前先取导航指纹，提交写盘前再复核，杜绝扫描中途原子替换 ISO 把旧目录存到新盘名下。
         var navStamp = NavigationFingerprint(path);
@@ -116,7 +129,7 @@ internal sealed class DiscEditionStore(string dataPath)
             DiscProbe.Result result;
             try
             {
-                result = await DiscProbe.InspectPlaylist(ffprobe, DiscVolume.FolderRoot(path) ?? path, playlist, ct).ConfigureAwait(false);
+                result = await inspectPlaylist(DiscVolume.FolderRoot(path) ?? path, playlist, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException or TimeoutException or System.ComponentModel.Win32Exception)
             { result = new("failed"); }
@@ -220,6 +233,77 @@ internal sealed class DiscEditionStore(string dataPath)
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or JsonException)
         { return new(null, null, []); }
+    }
+
+    /// <summary>
+    /// 供管理总览读取光盘探测摘要：强制核对当前磁盘导航指纹与每条播放列表探针指纹，
+    /// 换盘或新盘尚未探测时统一返回未探测（pending），绝不继承旧盘 DV 徽标，也不误报无 DV。
+    /// </summary>
+    internal static OverviewSummary SummarizeForSource(string jsonPath, string? sourcePath)
+    {
+        if (string.IsNullOrEmpty(sourcePath) || !File.Exists(jsonPath))
+            return new(false, "pending", null);
+
+        var currentNav = NavigationFingerprint(sourcePath);
+        if (string.IsNullOrEmpty(currentNav))
+            return new(false, "pending", null);
+
+        try
+        {
+            var json = File.ReadAllText(jsonPath);
+            using var parsed = JsonDocument.Parse(json);
+            if (parsed.RootElement.ValueKind != JsonValueKind.Object
+                || !parsed.RootElement.TryGetProperty("Probes", out _))
+                return new(false, "pending", null);
+
+            var doc = JsonSerializer.Deserialize<StoreDocument>(json);
+            if (doc is null
+                || string.IsNullOrEmpty(doc.NavigationFingerprint)
+                || !string.Equals(doc.NavigationFingerprint, currentNav, StringComparison.Ordinal)
+                || doc.Editions is not { Length: > 0 }
+                || doc.Probes is not { Count: > 0 })
+                return new(false, "pending", null);
+
+            string? bestDv = null;
+            bool anyMatched = false, anyNoEl = false, anyFailed = false, anyUnknown = false;
+            foreach (var edition in doc.Editions)
+            {
+                if (!doc.Probes.TryGetValue(edition.Playlist, out var probe)
+                    || string.IsNullOrEmpty(probe.Fingerprint))
+                    continue;
+                var expectedFp = Fingerprint(sourcePath, edition);
+                if (string.IsNullOrEmpty(expectedFp)
+                    || !string.Equals(expectedFp, probe.Fingerprint, StringComparison.Ordinal))
+                    continue;
+
+                anyMatched = true;
+                var res = probe.Result;
+                if (res.Status == "confirmed")
+                {
+                    bestDv = res.Profile is int pf
+                        ? (string.IsNullOrEmpty(res.EnhancementLayer) ? $"DV P{pf}" : $"DV P{pf} {res.EnhancementLayer}")
+                        : "DV";
+                }
+                else if (res.Status == "no-enhancement-layer") anyNoEl = true;
+                else if (res.Status == "failed") anyFailed = true;
+                else if (res.Status == "unknown") anyUnknown = true;
+            }
+
+            if (!anyMatched) return new(false, "pending", null);
+            if (bestDv is not null) return new(true, "dv", bestDv);
+            if (anyNoEl) return new(true, "no-dv", null);
+            if (anyFailed) return new(true, "failed", null);
+            if (anyUnknown) return new(true, "unknown", null);
+            return new(true, "unknown", null);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return new(false, "pending", null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return new(true, "failed", null);
+        }
     }
 
     private string PathFor(Guid id) => Path.Combine(_folder, id.ToString("N") + ".json");

@@ -30,12 +30,9 @@ internal sealed class BundledTools(string pluginDirectory)
         && File.Exists(Path.Combine(_root, "opencc", "s2t.json"))
         && File.Exists(Path.Combine(_root, "opencc", "t2s.json"))
         && File.Exists(Path.Combine(_root, "bin", "fasttext"))
-        && File.Exists(Path.Combine(_root, "lid.176.ftz"));
-
-    internal bool BitmapAvailable => Available && File.Exists(Path.Combine(_root, "bin", "bitmap-ocr"))
+        && File.Exists(Path.Combine(_root, "lid.176.ftz"))
+        && File.Exists(Path.Combine(_root, "bin", "bitmap-ocr"))
         && HasBitmapModels(BitmapModels);
-
-    internal bool BitmapBestModelsAvailable => false;
 
     internal Task<string> Convert(string config, string input, CancellationToken ct) =>
         Run("opencc", ["-c", Path.Combine(_root, "opencc", config), "-i", input], ct);

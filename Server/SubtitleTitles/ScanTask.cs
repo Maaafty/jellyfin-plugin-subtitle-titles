@@ -60,7 +60,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var config = plugin.Configuration;
         var tools = plugin.Tools;
-        if (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable))
+        if (!tools.Available)
             throw new InvalidOperationException("The bundled subtitle tools are missing or incompatible. Install the Linux x86-64 or ARM64 package.");
         var state = Path.Combine(paths.DataPath, StateDirectory);
         Directory.CreateDirectory(state);
@@ -133,17 +133,6 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         var tools = plugin.Tools;
         if (!tools.Available)
             return false;
-        // 缺少位图 OCR 模型时降级为仅扫描文本字幕并把位图轨标为未启用，避免整条单源请求 500 崩溃。
-        var effectiveConfig = config.EnableBitmapOcr && !tools.BitmapAvailable
-            ? new PluginConfiguration
-            {
-                LibraryIds = config.LibraryIds,
-                EnableBitmapOcr = false,
-                ReuseSeasonSubtitles = config.ReuseSeasonSubtitles,
-                AutoScanOnLibraryChange = config.AutoScanOnLibraryChange,
-                AutoScanDelaySeconds = config.AutoScanDelaySeconds,
-            }
-            : config;
         var sources = item.GetMediaSources(false);
         var source = sources.FirstOrDefault(entry => Guid.TryParse(entry.Id, out var id) && id == sourceId);
         if (source is null) return false;
@@ -153,7 +142,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         string status = "Completed";
         try
         {
-            await ScanMediaSourceAsync(item, source, sources.Count, state, effectiveConfig, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
+            await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
             return true;
         }
         catch (OperationCanceledException)
@@ -386,7 +375,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 throw new InvalidDataException("Blu-ray disc changed during probe");
         }
         var fingerprint = Fingerprint(path, inputs, disc);
-        bool cacheMatches = record is not null && CacheMatches(record, fingerprint, inputs, path, isDisc);
+        bool cacheMatches = CanReuseCachedRecord(record, fingerprint, inputs, path, isDisc);
         var cached = cacheMatches ? record!.Tracks : [];
         var tracks = inputs.Where(input => !IsBitmap(input)
             || (config.EnableBitmapOcr && (disc is null || disc.IsSubtitleInPlaylist(input.Stream.Index)))).ToArray();
@@ -737,6 +726,19 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                 && stream.Index == edit.Index && stream.Codec == edit.Codec);
     }
 
+    internal static bool HasMatchingDiscMediaStamp(ScanRecord record, string? sourcePath)
+        => Recognition.HasMatchingDiscMediaStamp(record.MediaStamp, sourcePath);
+
+    internal static bool CanReuseDiscRecord(ScanRecord? record, string fingerprint, string? sourcePath)
+        => record is not null && Recognition.CanReuseDiscSubtitleCache(record.Fingerprint, record.MediaStamp, fingerprint, sourcePath);
+
+    private static bool CanReuseCachedRecord(ScanRecord? record, string fingerprint, Input[] inputs, string path, bool isDisc)
+    {
+        if (record is null) return false;
+        if (isDisc) return CanReuseDiscRecord(record, fingerprint, path);
+        return CacheMatches(record, fingerprint, inputs, path, disc: false);
+    }
+
     private static bool CacheMatches(ScanRecord record, string fingerprint, Input[] inputs, string path, bool disc)
         => record.Fingerprint == fingerprint || (!disc &&
             record.Fingerprint == Fingerprint(path, inputs.Where(input => !IsBitmap(input) || input.Format == "sup").ToArray()));
@@ -808,6 +810,19 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
             && Path.GetExtension(path).Equals(".sub", StringComparison.OrdinalIgnoreCase)
             ? Path.ChangeExtension(path, ".idx") : stream.Path;
 
+    internal static bool IsDiscRecordFresh(
+        ScanRecord record,
+        string? sourcePath,
+        IReadOnlyList<(int Index, string? Codec)> currentSubtitles)
+    {
+        var recordedTracks = record.Tracks.Select(t => (t.Index, (string?)t.Codec)).ToArray();
+        var recordedIssues = record.Issues is { Length: > 0 }
+            ? record.Issues.Select(i => (i.Index, i.Codec)).ToArray()
+            : [];
+        return Recognition.IsDiscSubtitleCacheValid(
+            record.Fingerprint, record.MediaStamp, recordedTracks, recordedIssues, sourcePath, currentSubtitles);
+    }
+
     /// <summary>
     /// 轻量核对缓存记录与当前磁盘文件是否一致（仅检查文件大小、修改时间与字幕流清单，零文件内容读取），
     /// 防止用户替换外挂字幕或视频文件后读取接口继续返回陈旧识别结果。
@@ -816,18 +831,16 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     {
         if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(record.Fingerprint)) return false;
         if (!isDisc)
-            return Fingerprint(sourcePath, Inputs(streams, sourcePath, disc: false)) == record.Fingerprint;
-        if (record.MediaStamp is null) return true;
-        return string.Equals(FormatMediaStamp(sourcePath), record.MediaStamp, StringComparison.Ordinal);
+        {
+            var inputs = Inputs(streams, sourcePath, disc: false);
+            return CacheMatches(record, Fingerprint(sourcePath, inputs), inputs, sourcePath, disc: false);
+        }
+        var subtitles = streams.Where(s => s.Type == MediaStreamType.Subtitle)
+            .Select(s => (s.Index, (string?)s.Codec)).ToArray();
+        return IsDiscRecordFresh(record, sourcePath, subtitles);
     }
 
-    internal static string? FormatMediaStamp(string path)
-    {
-        // 目录型 BDMV 纳入全部 PLAYLIST/*.mpls 与 STREAM/*.m2ts 片段指纹，防止只替换正片 .m2ts 漏检。
-        if (DiscVolume.FolderRoot(path) is not null)
-            return DiscEditionStore.NavigationFingerprint(path);
-        return DiscVolume.Stamp.Read(path) is { } s ? $"{s.Path}\t{s.Size}\t{s.Modified}" : null;
-    }
+    internal static string? FormatMediaStamp(string path) => Recognition.FormatDiscMediaStamp(path);
 
     private bool SourceMatches(Guid id, IReadOnlyList<MediaStream> rows, string path, DiscSubtitleProbe? disc, string fingerprint)
         => (disc is null || (string.Equals(library.GetItemById(id)?.Path, path, StringComparison.Ordinal) && disc.MatchesRows(rows)))
@@ -864,18 +877,10 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         Dictionary<int, List<string>> rawSamples,
         CancellationToken ct)
     {
-        var args = new List<string>
-        {
-            "-nostdin", "-v", "error", "-copyts",
-            "-ss", window.StartSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "-t", window.DurationSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "-i", mediaPath,
-        };
-        foreach (var input in inputs)
-        {
-            args.AddRange(["-map", $"0:{input.Stream.Index}",
-                "-c:s", input.Format == "ass" ? "copy" : "srt", "-f", input.Format, SampleOutput(work, tag, input)]);
-        }
+        var outputs = new (int StreamIndex, string Format, string OutputPath)[inputs.Length];
+        for (int i = 0; i < inputs.Length; i++)
+            outputs[i] = (inputs[i].Stream.Index, inputs[i].Format, SampleOutput(work, tag, inputs[i]));
+        var args = Recognition.BuildSampleWindowArgs(mediaPath, window, outputs);
         try
         {
             await Tool.Run(encoder.EncoderPath, args, ct, TimeSpan.FromMinutes(3)).ConfigureAwait(false);

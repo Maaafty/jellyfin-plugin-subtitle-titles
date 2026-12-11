@@ -50,7 +50,18 @@ mReel 的影片详情可以选择光盘版本。播放请求只允许读取选�
 
 ## 打包和发布（维护者）
 
-在开发机运行下列命令，URL 改成最终用于托管文件的地址。打包机需要 Docker、.NET SDK、Python 3.11 和 curl，普通安装者不需要这些工具。
+**正式发布仓库**：`https://github.com/Maaafty/jellyfin-plugin-subtitle-titles`（Jellyfin 仓库订阅 `releases/latest/download/manifest.json`）。
+
+标准发布步骤：
+1. 递增 `Server/SubtitleTitles/SubtitleTitles.csproj` 的 `<Version>`，本地确认 `dotnet test Server/SubtitleTitles.Tests/SubtitleTitles.Tests.csproj -c Release -p:NuGetAudit=false` 通过；
+2. 将 `Server/SubtitleTitles/` 与 `Server/SubtitleTitles.Tests/` 同步推送到 `Maaafty/jellyfin-plugin-subtitle-titles` 的 `main` 分支（并按需更新 `.github/workflows/plugin-package.yml` 中的基线版本与 `changelog`）；
+3. 触发云端构建与发布：
+   ```sh
+   gh workflow run plugin-package.yml -R Maaafty/jellyfin-plugin-subtitle-titles -f publish_release=true
+   ```
+   工作流会自动在 `ubuntu-24.04` 编译 .NET、跑单元测试、检查 `Settings.html` JS 语法、打包 Linux x64 运行时（含 PP-OCRv5 + ONNX Runtime）、跑 Docker OCR 实测验证，并上传至 GitHub Release `v<Version>`。
+
+如需在本地离线打包，在开发机运行下列命令，URL 改成最终用于托管文件的地址。打包机需要 Docker、.NET SDK、Python 3.11 和 curl，普通安装者不需要这些工具。
 
 ```sh
 # 仅打包 Linux x86_64（默认）

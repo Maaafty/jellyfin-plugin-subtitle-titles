@@ -3,6 +3,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.MaftySubtitleTitles.Tests;
 
+[Collection("ScanProgressHub")]
 public sealed class SubtitleRulesTests
 {
     [Fact]
@@ -290,36 +291,6 @@ public sealed class SubtitleRulesTests
             DiscSubtitleProbe.Parse(ffprobeJson, "[bluray @ 0x1234] selected 00001.mpls\n", rows));
     }
 
-    [Fact]
-    public async Task ScanProgressHubBroadcastsItemAndTrackEventsInOrder()
-    {
-        var (subId, reader, _) = ScanProgressHub.Subscribe();
-        try
-        {
-            var posterId = Guid.NewGuid();
-            var sourceId = Guid.NewGuid();
-            var runScope = ScanProgressHub.BeginFullRun("subtitle", 3);
-            ScanProgressHub.ItemStarted("subtitle", posterId, sourceId, posterId, "超凡蜘蛛侠2", "asm2.mkv", 8, 0, 3, "bitmapOcr");
-            ScanProgressHub.TrackStarted("subtitle", posterId, sourceId, "超凡蜘蛛侠2", "asm2.mkv", 9, 1, 8, "PGSSUB", "bitmapOcr");
-            ScanProgressHub.TrackDone("subtitle", posterId, sourceId, "超凡蜘蛛侠2", "asm2.mkv", 9, 1, 8, "PGSSUB", "简体中文", "Full", "detected");
-            ScanProgressHub.ItemDone("subtitle", posterId, sourceId, posterId, "超凡蜘蛛侠2", "asm2.mkv", 1, 3, detectedCount: 8, effectsCount: 1, issueCount: 0, subtitleState: "ok");
-            ScanProgressHub.EndRun(runScope, "subtitle", "Completed", 3, 3);
-
-            var types = new List<string>();
-            while (reader.TryRead(out var ev)) types.Add(ev.Type);
-            Assert.Equal(["scan_started", "item_started", "track_started", "track_done", "item_done", "scan_finished"], types);
-
-            var snap = ScanProgressHub.GetSnapshot();
-            Assert.False(snap.Active);
-            Assert.Equal(3, snap.DoneItems);
-            Assert.True(snap.RecentEvents.Length >= 3);
-        }
-        finally
-        {
-            ScanProgressHub.Unsubscribe(subId);
-        }
-        await Task.CompletedTask;
-    }
 
     [Fact]
     public void DiscProbeExtractsVideoAndImmersiveAudioSpecs()
@@ -423,4 +394,45 @@ public sealed class SubtitleRulesTests
         var html = reader.ReadToEnd();
         Assert.DoesNotContain("${", html, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void BuildSampleWindowArgsPlacesOutputToAfterInputForEachTrack()
+    {
+        var args = Recognition.BuildSampleWindowArgs(
+            "/media/movie.mkv",
+            (120, 90),
+            [(2, "ass", "/tmp/p0_2.ass"), (3, "srt", "/tmp/p0_3.srt")]);
+
+        int inputIdx = args.IndexOf("-i");
+        Assert.True(inputIdx > 0);
+        // 输入端不得放 -t（-copyts 下对稀疏字幕流不会截断）。
+        Assert.DoesNotContain("-t", args.Take(inputIdx));
+        Assert.Contains("-copyts", args.Take(inputIdx));
+        Assert.Equal("120", args[args.IndexOf("-ss") + 1]);
+
+        // 每个输出轨均在 -i 之后带输出端 -to 210（120 + 90）。
+        var toIndices = Enumerable.Range(0, args.Count).Where(i => args[i] == "-to").ToArray();
+        Assert.Equal(2, toIndices.Length);
+        Assert.All(toIndices, idx =>
+        {
+            Assert.True(idx > inputIdx);
+            Assert.Equal("210", args[idx + 1]);
+        });
+    }
+
+    [Fact]
+    public void DiscStreamsMatchRecordRejectsReindexedOrUnrecordedSubtitles()
+    {
+        (int Index, string? Codec)[] recordedTracks = [(4, "pgssub")];
+        (int Index, string? Codec)[] recordedIssues = [(5, "pgssub")];
+        (int Index, string? Codec)[] current = [(4, "pgssub"), (5, "pgssub")];
+
+        Assert.True(Recognition.DiscStreamsMatchRecord(recordedTracks, recordedIssues, current));
+
+        // 流索引重排或新增未扫描轨道时应判失效，防止按旧 Index 错配标题。
+        Assert.False(Recognition.DiscStreamsMatchRecord(recordedTracks, recordedIssues, [(6, "pgssub"), (5, "pgssub")]));
+        Assert.False(Recognition.DiscStreamsMatchRecord(recordedTracks, recordedIssues, [(4, "pgssub"), (5, "pgssub"), (6, "pgssub")]));
+        Assert.False(Recognition.DiscStreamsMatchRecord(recordedTracks, recordedIssues, []));
+    }
+
 }

@@ -138,6 +138,119 @@ internal static partial class Recognition
         return !hasChinese || chinese is Language.Simplified or Language.Traditional;
     }
 
+    /// <summary>
+    /// 构造大文件文本字幕跳读抽样的 FFmpeg 参数：
+    /// -copyts 下输入端 -t 不会截断仅映射稀疏字幕流的解复用，必须在每个输出端通过 -to 指定绝对截止时刻。
+    /// </summary>
+    internal static List<string> BuildSampleWindowArgs(
+        string mediaPath,
+        (double StartSeconds, double DurationSeconds) window,
+        IReadOnlyList<(int StreamIndex, string Format, string OutputPath)> outputs)
+    {
+        var startText = window.StartSeconds.ToString(CultureInfo.InvariantCulture);
+        var endText = (window.StartSeconds + window.DurationSeconds).ToString(CultureInfo.InvariantCulture);
+        var args = new List<string>(7 + outputs.Count * 8)
+        {
+            "-nostdin", "-v", "error", "-copyts",
+            "-ss", startText,
+            "-i", mediaPath,
+        };
+        foreach (var output in outputs)
+        {
+            args.AddRange(["-to", endText, "-map", $"0:{output.StreamIndex}",
+                "-c:s", output.Format == "ass" ? "copy" : "srt", "-f", output.Format, output.OutputPath]);
+        }
+        return args;
+    }
+
+    /// <summary>
+    /// 统一计算光盘源的当前文件指纹：目录型 BDMV 纳入全部 PLAYLIST/*.mpls 与 STREAM/*.m2ts 片段元数据，
+    /// ISO 则记录路径、文件大小与修改时间，防止同路径换盘漏检。
+    /// </summary>
+    internal static string? FormatDiscMediaStamp(string path)
+    {
+        if (DiscVolume.FolderRoot(path) is not null)
+            return DiscEditionStore.NavigationFingerprint(path);
+        return DiscVolume.Stamp.Read(path) is { } s ? $"{s.Path}\t{s.Size}\t{s.Modified}" : null;
+    }
+
+    /// <summary>
+    /// 光盘字幕缓存的统一介质有效性规则：MediaStamp 缺失、当前磁盘不可验证或不匹配时一律判失效。
+    /// </summary>
+    internal static bool HasMatchingDiscMediaStamp(string? recordedMediaStamp, string? sourcePath)
+    {
+        if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(recordedMediaStamp))
+            return false;
+        var current = FormatDiscMediaStamp(sourcePath);
+        return !string.IsNullOrEmpty(current)
+            && string.Equals(current, recordedMediaStamp, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 读取端与展示端使用的光盘字幕缓存新鲜度判定：强校验 MediaStamp 与字幕流清单一一对应。
+    /// </summary>
+    internal static bool IsDiscSubtitleCacheValid(
+        string? recordedFingerprint,
+        string? recordedMediaStamp,
+        IReadOnlyList<(int Index, string? Codec)> recordedTracks,
+        IReadOnlyList<(int Index, string? Codec)> recordedIssues,
+        string? sourcePath,
+        IReadOnlyList<(int Index, string? Codec)> currentSubtitles)
+    {
+        if (string.IsNullOrEmpty(recordedFingerprint)) return false;
+        if (!HasMatchingDiscMediaStamp(recordedMediaStamp, sourcePath)) return false;
+        return DiscStreamsMatchRecord(recordedTracks, recordedIssues, currentSubtitles);
+    }
+
+    /// <summary>
+    /// 扫描端决定是否跳过重扫的光盘字幕缓存复用判定：与读取端共享同一条 MediaStamp 规则。
+    /// </summary>
+    internal static bool CanReuseDiscSubtitleCache(
+        string? recordedFingerprint,
+        string? recordedMediaStamp,
+        string currentFingerprint,
+        string? sourcePath)
+        => !string.IsNullOrEmpty(recordedFingerprint)
+            && string.Equals(recordedFingerprint, currentFingerprint, StringComparison.Ordinal)
+            && HasMatchingDiscMediaStamp(recordedMediaStamp, sourcePath);
+
+    /// <summary>
+    /// 核对蓝光原盘缓存记录与当前字幕流列表是否一一对应，防止流索引重排后按旧 Index 错配标题与 PID。
+    /// </summary>
+    internal static bool DiscStreamsMatchRecord(
+        IReadOnlyList<(int Index, string? Codec)> recordedTracks,
+        IReadOnlyList<(int Index, string? Codec)> recordedIssues,
+        IReadOnlyList<(int Index, string? Codec)> currentSubtitles)
+    {
+        if (currentSubtitles.Count == 0) return recordedTracks.Count == 0;
+        foreach (var track in recordedTracks)
+        {
+            bool found = false;
+            foreach (var stream in currentSubtitles)
+            {
+                if (stream.Index == track.Index && stream.Codec == track.Codec) { found = true; break; }
+            }
+            if (!found) return false;
+        }
+        foreach (var stream in currentSubtitles)
+        {
+            bool matched = false;
+            foreach (var track in recordedTracks)
+            {
+                if (track.Index == stream.Index && track.Codec == stream.Codec) { matched = true; break; }
+            }
+            if (!matched)
+            {
+                foreach (var issue in recordedIssues)
+                {
+                    if (issue.Index == stream.Index && issue.Codec == stream.Codec) { matched = true; break; }
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
     private sealed class BitmapRegion
     {
         internal double Coverage;

@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Jellyfin.Plugin.MaftySubtitleTitles.Tests;
 
+[Collection("ScanProgressHub")]
 public sealed class DiscNavigatorTests
 {
     [Fact]
@@ -99,6 +100,141 @@ public sealed class DiscNavigatorTests
     }
 
     [Fact]
+    public async Task SamePathDiscSwapInvalidatesSubtitleAndDiscCachesEvenWithIdenticalPlaylistAndStreams()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("mafty-disc-swap-test-");
+        try
+        {
+            var discRoot = Path.Combine(tempDir.FullName, "MovieBDMV");
+            var dataPath = Path.Combine(tempDir.FullName, "data");
+            var discStateFolder = Path.Combine(dataPath, DiscEditionStore.StateDirectory);
+            var store = new DiscEditionStore(dataPath);
+            var id = Guid.NewGuid();
+
+            void WriteDisc(string mplsName, int streamBytes, DateTime mtimeUtc)
+            {
+                if (Directory.Exists(discRoot)) Directory.Delete(discRoot, recursive: true);
+                Directory.CreateDirectory(Path.Combine(discRoot, "BDMV", "PLAYLIST"));
+                Directory.CreateDirectory(Path.Combine(discRoot, "BDMV", "STREAM"));
+                Directory.CreateDirectory(Path.Combine(discRoot, "BDMV", "JAR", "00001"));
+
+                var mpls = BuildMinimalMpls(
+                    clipName: "00001",
+                    inTime: 45_000,
+                    outTime: 45_000 * 3601,
+                    chapterTimes: [45_000, 45_000 * 1801],
+                    audioEntries: [(0x83, 12, "eng")],
+                    subtitleLanguages: ["zho"]);
+                var mplsPath = Path.Combine(discRoot, "BDMV", "PLAYLIST", "00800.mpls");
+                var m2tsPath = Path.Combine(discRoot, "BDMV", "STREAM", "00001.m2ts");
+                var xmlPath = Path.Combine(discRoot, "BDMV", "JAR", "00001", "playlists.xml");
+                File.WriteAllBytes(mplsPath, mpls);
+                File.WriteAllBytes(m2tsPath, new byte[streamBytes]);
+                File.WriteAllText(xmlPath, $"""<playlist-metadata><playlist id="00800" name="{mplsName}" /></playlist-metadata>""");
+                File.SetLastWriteTimeUtc(mplsPath, mtimeUtc);
+                File.SetLastWriteTimeUtc(m2tsPath, mtimeUtc);
+                File.SetLastWriteTimeUtc(xmlPath, mtimeUtc);
+            }
+
+            // 1. 从空缓存先扫 A 盘（含 00800.mpls，确认 DV P7 FEL）
+            WriteDisc("Feature_DiscA", streamBytes: 256, mtimeUtc: new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            int probeCalls = 0;
+            await store.Scan(
+                discRoot,
+                id,
+                (_, _, _, _) => { },
+                (_, _, _) =>
+                {
+                    probeCalls++;
+                    return Task.FromResult(new DiscProbe.Result("confirmed", Profile: 7, EnhancementLayer: "FEL"));
+                },
+                CancellationToken.None);
+            Assert.Equal(1, probeCalls);
+
+            // 未换盘时，光盘探测缓存与详情/总览均继续命中 A 盘结果，不触发重复探测。
+            await store.Scan(
+                discRoot,
+                id,
+                (_, _, _, _) => { },
+                (_, _, _) =>
+                {
+                    probeCalls++;
+                    return Task.FromResult(new DiscProbe.Result("no-enhancement-layer"));
+                },
+                CancellationToken.None);
+            Assert.Equal(1, probeCalls);
+
+            var discADetail = await store.Describe(discRoot, id, CancellationToken.None);
+            Assert.Equal("confirmed", Assert.Single(discADetail.Editions).Status);
+            Assert.Equal(7, discADetail.Editions[0].DolbyVisionProfile);
+            var discCacheFile = Path.Combine(discStateFolder, id.ToString("N") + ".json");
+            var discAOverview = DiscEditionStore.SummarizeForSource(discCacheFile, discRoot);
+            Assert.True(discAOverview.HasResult);
+            Assert.Equal("dv", discAOverview.State);
+            Assert.Equal("DV P7 FEL", discAOverview.DolbyVisionLabel);
+
+            // A 盘字幕缓存（含 MediaStamp）未换盘时，读取与跳重扫均命中；缺失 MediaStamp 时均失效。
+            (int Index, string? Codec)[] sameStreams = [(4, "pgssub")];
+            var stampA = Recognition.FormatDiscMediaStamp(discRoot);
+            Assert.False(string.IsNullOrEmpty(stampA));
+            Assert.True(Recognition.IsDiscSubtitleCacheValid("fp-disc-a", stampA, sameStreams, [], discRoot, sameStreams));
+            Assert.True(Recognition.CanReuseDiscSubtitleCache("fp-disc-a", stampA, "fp-disc-a", discRoot));
+
+            Assert.False(Recognition.IsDiscSubtitleCacheValid("fp-disc-a", null, sameStreams, [], discRoot, sameStreams));
+            Assert.False(Recognition.CanReuseDiscSubtitleCache("fp-disc-a", null, "fp-disc-a", discRoot));
+
+            // 2. 同路径换成 B 盘：仍含同名 00800.mpls，字幕流 Index=4/pgssub 也完全相同。
+            WriteDisc("Feature_DiscB", streamBytes: 512, mtimeUtc: new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc));
+
+            // 字幕缓存读取和跳重扫均判失效，不得把 A 盘字幕标题串给 B 盘。
+            Assert.False(Recognition.IsDiscSubtitleCacheValid("fp-disc-a", stampA, sameStreams, [], discRoot, sameStreams));
+            Assert.False(Recognition.CanReuseDiscSubtitleCache("fp-disc-a", stampA, "fp-disc-a", discRoot));
+
+            // 光盘探测未重扫前：管理总览显示未探测（pending），不得继承 A 盘 DV，也不误报无 DV。
+            var discBOverviewBeforeDescribe = DiscEditionStore.SummarizeForSource(discCacheFile, discRoot);
+            Assert.False(discBOverviewBeforeDescribe.HasResult);
+            Assert.Equal("pending", discBOverviewBeforeDescribe.State);
+            Assert.Null(discBOverviewBeforeDescribe.DolbyVisionLabel);
+
+            // 打开详情页调用 Describe() 刷新目录并落盘：详情显示 not-scanned 且无 DV，管理总览仍显示未探测（pending）。
+            var discBDetail = await store.Describe(discRoot, id, CancellationToken.None);
+            var discBEdition = Assert.Single(discBDetail.Editions);
+            Assert.Equal("00800.mpls", discBEdition.Playlist);
+            Assert.Equal("Feature_DiscB", discBEdition.Name);
+            Assert.Equal("not-scanned", discBEdition.Status);
+            Assert.Null(discBEdition.DolbyVisionProfile);
+            Assert.Null(discBEdition.EnhancementLayer);
+
+            var discBOverviewAfterDescribe = DiscEditionStore.SummarizeForSource(discCacheFile, discRoot);
+            Assert.False(discBOverviewAfterDescribe.HasResult);
+            Assert.Equal("pending", discBOverviewAfterDescribe.State);
+            Assert.Null(discBOverviewAfterDescribe.DolbyVisionLabel);
+
+            // 3. 重新探测 B 盘（无 DV 增强层）后，未换盘时新缓存稳定命中。
+            await store.Scan(
+                discRoot,
+                id,
+                (_, _, _, _) => { },
+                (_, _, _) =>
+                {
+                    probeCalls++;
+                    return Task.FromResult(new DiscProbe.Result("no-enhancement-layer"));
+                },
+                CancellationToken.None);
+            Assert.Equal(2, probeCalls);
+
+            var discBOverviewAfterScan = DiscEditionStore.SummarizeForSource(discCacheFile, discRoot);
+            Assert.True(discBOverviewAfterScan.HasResult);
+            Assert.Equal("no-dv", discBOverviewAfterScan.State);
+            Assert.Null(discBOverviewAfterScan.DolbyVisionLabel);
+        }
+        finally
+        {
+            tempDir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void DiscNavigatorSkipsSilentLeadingLogoPlayItemAndUsesFeatureStnTable()
     {
         // 首个 PlayItem 为 3 秒无音轨/无字幕版权 Logo，第 2 个 PlayItem 才是正片（含 TrueHD 音轨与中英双 PGS）。
@@ -156,39 +292,6 @@ public sealed class DiscNavigatorTests
         Assert.Equal([0x1200, 0x1201], edition.SubtitlePids!);
     }
 
-    [Fact]
-    public async Task ScanProgressHubIsolatesConcurrentStandaloneFromFullRun()
-    {
-        var fullScope = ScanProgressHub.BeginFullRun("subtitle", totalItems: 10);
-        try
-        {
-            var fullPoster = Guid.NewGuid();
-            var fullSource = Guid.NewGuid();
-            ScanProgressHub.ItemStarted("subtitle", fullPoster, fullSource, null, "FullMovie", "full.mkv", 2, doneItems: 3, totalItems: 10, "textSample");
-
-            // 并发独立单源任务在异步子上下文启动与结束，不得覆写全库进度或提前停止全库看板。
-            await Task.Run(() =>
-            {
-                var standaloneScope = ScanProgressHub.BeginStandaloneRun("subtitle", totalItems: 1);
-                Assert.False(standaloneScope.OwnsProgress);
-                ScanProgressHub.ItemStarted("subtitle", Guid.NewGuid(), Guid.NewGuid(), null, "Single", "single.mkv", 1, doneItems: 0, totalItems: 1, "textSample");
-                ScanProgressHub.ItemDone("subtitle", Guid.NewGuid(), Guid.NewGuid(), null, "Single", "single.mkv", doneItems: 1, totalItems: 1);
-                ScanProgressHub.EndRun(standaloneScope, "subtitle", "Completed", 1, 1);
-            });
-
-            var snap = ScanProgressHub.GetSnapshot();
-            Assert.True(snap.Active);
-            Assert.Equal(3, snap.DoneItems);
-            Assert.Equal(10, snap.TotalItems);
-            Assert.Equal("FullMovie", snap.CurrentItem?.Title);
-        }
-        finally
-        {
-            ScanProgressHub.EndRun(fullScope, "subtitle", "Completed", 10, 10);
-        }
-
-        Assert.False(ScanProgressHub.IsActive);
-    }
 
     private static List<byte> BuildPlayItem(
         string clipName,

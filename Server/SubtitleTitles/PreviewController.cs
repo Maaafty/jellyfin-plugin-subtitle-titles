@@ -31,14 +31,11 @@ public sealed class PreviewController(
         bool HasIssue,
         int DetectedCount,
         int EffectsCount,
-        int IssueCount);
-
-    private readonly record struct DiscCacheSummary(
-        string State,
-        string? DolbyVisionLabel);
+        int IssueCount,
+        string? MediaStamp,
+        bool HasSourceIssue);
 
     private static readonly ConcurrentDictionary<string, (long Ticks, SubtitleCacheSummary Summary)> SubtitleSummaryCache = new(StringComparer.Ordinal);
-    private static readonly ConcurrentDictionary<string, (long Ticks, DiscCacheSummary Summary)> DiscSummaryCache = new(StringComparer.Ordinal);
 
     public sealed record Source(
         Guid Id,
@@ -73,8 +70,7 @@ public sealed class PreviewController(
         string? DolbyVisionLabel);
 
     public sealed record Catalog(
-        bool TextAvailable,
-        bool BitmapAvailable,
+        bool ToolsAvailable,
         Poster[] Posters,
         int SubtitleSourcesTotal,
         int SubtitleSourcesScanned,
@@ -95,7 +91,6 @@ public sealed class PreviewController(
         var selected = plugin.Configuration.LibraryIds.ToHashSet();
         Dictionary<Guid, (BaseItem Item, bool IsSeries, Dictionary<Guid, Source> Sources)> groups = [];
         var subtitleSummaries = ReadSubtitleSummaries(StateFolder, ct);
-        var discSummaries = ReadDiscSummaries(DiscStateFolder, ct);
 
         if (selected.Count != 0)
         {
@@ -126,14 +121,24 @@ public sealed class PreviewController(
                         bool isDisc = DiscVolume.IsDisc(source.Path);
                         int subtitleCount = source.MediaStreams?.Count(s => s.Type == MediaStreamType.Subtitle) ?? 0;
                         bool hasSubRecord = subtitleSummaries.TryGetValue(id, out var subSummary);
+                        if (hasSubRecord && isDisc && !subSummary.HasSourceIssue)
+                        {
+                            if (!Recognition.HasMatchingDiscMediaStamp(subSummary.MediaStamp, source.Path))
+                            {
+                                hasSubRecord = false;
+                                subSummary = default;
+                            }
+                        }
                         string subState = subtitleCount == 0 && !hasSubRecord
                             ? "none"
                             : !hasSubRecord
                                 ? "pending"
                                 : subSummary.HasIssue ? "issue" : "ok";
-                        DiscCacheSummary discSummary = default;
-                        bool hasDiscRecord = isDisc && discSummaries.TryGetValue(id, out discSummary);
-                        string? discState = isDisc ? (hasDiscRecord ? discSummary.State : "pending") : null;
+                        var discSummary = isDisc
+                            ? SummarizeDiscForOverview(DiscStateFolder, id, source.Path)
+                            : default;
+                        bool hasDiscRecord = isDisc && discSummary.HasResult;
+                        string? discState = isDisc ? discSummary.State : null;
                         string? dvLabel = hasDiscRecord ? discSummary.DolbyVisionLabel : null;
 
                         AddSource(
@@ -205,7 +210,6 @@ public sealed class PreviewController(
 
         return new(
             plugin.Tools.Available,
-            plugin.Tools.BitmapAvailable,
             posters,
             totalSubSources,
             scannedSubSources,
@@ -537,7 +541,7 @@ public sealed class PreviewController(
         {
             using var stream = System.IO.File.OpenRead(path);
             var record = JsonSerializer.Deserialize<ScanTask.ScanRecord>(stream);
-            if (record is null) return new(true, 0, 0, 1);
+            if (record is null) return new(true, 0, 0, 1, null, true);
             int failedIssues = 0;
             if (record.SourceIssue is not null && record.SourceIssue != "bitmapDisabled")
                 failedIssues++;
@@ -560,93 +564,16 @@ public sealed class PreviewController(
             }
             // 只要存在明确失败，或该片源全部已扫轨道均无有效结论时标为需关注。
             int issueCount = failedIssues + (detected == 0 && effects == 0 && inconclusive > 0 ? inconclusive : 0);
-            return new(issueCount > 0, detected, effects, issueCount);
+            return new(issueCount > 0, detected, effects, issueCount, record.MediaStamp, record.SourceIssue is not null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            return new(true, 0, 0, 1);
+            return new(true, 0, 0, 1, null, true);
         }
     }
 
-    private static Dictionary<Guid, DiscCacheSummary> ReadDiscSummaries(string folder, CancellationToken ct)
-    {
-        var results = new Dictionary<Guid, DiscCacheSummary>();
-        if (!Directory.Exists(folder)) return results;
-        foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*.json"))
-        {
-            ct.ThrowIfCancellationRequested();
-            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out var id)) continue;
-            long ticks = file.LastWriteTimeUtc.Ticks;
-            if (DiscSummaryCache.TryGetValue(file.FullName, out var cached) && cached.Ticks == ticks)
-            {
-                results[id] = cached.Summary;
-                continue;
-            }
-            var summary = ParseDiscSummary(file.FullName);
-            DiscSummaryCache[file.FullName] = (ticks, summary);
-            results[id] = summary;
-        }
-        return results;
-    }
-
-    private static DiscCacheSummary ParseDiscSummary(string path)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(path));
-            JsonElement probes;
-            HashSet<string>? validPlaylists = null;
-            if (doc.RootElement.TryGetProperty("Probes", out var wrapped) && wrapped.ValueKind == JsonValueKind.Object)
-            {
-                probes = wrapped;
-                if (doc.RootElement.TryGetProperty("Editions", out var editionsEl) && editionsEl.ValueKind == JsonValueKind.Array)
-                {
-                    validPlaylists = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var ed in editionsEl.EnumerateArray())
-                    {
-                        if (ed.TryGetProperty("Playlist", out var pl) && pl.GetString() is { Length: > 0 } name)
-                            validPlaylists.Add(name);
-                    }
-                }
-            }
-            else
-            {
-                probes = doc.RootElement;
-            }
-
-            string? bestDv = null;
-            bool anyProbe = false, anyNoEl = false, anyFailed = false, anyUnknown = false;
-            foreach (var entry in probes.EnumerateObject())
-            {
-                if (validPlaylists is not null && !validPlaylists.Contains(entry.Name))
-                    continue;
-                if (entry.Value.ValueKind != JsonValueKind.Object || !entry.Value.TryGetProperty("Result", out var res))
-                    continue;
-                anyProbe = true;
-                var status = res.TryGetProperty("Status", out var s) ? s.GetString() : null;
-                if (status == "confirmed")
-                {
-                    int? profile = res.TryGetProperty("Profile", out var p) && p.ValueKind == JsonValueKind.Number ? p.GetInt32() : null;
-                    string? layer = res.TryGetProperty("EnhancementLayer", out var l) ? l.GetString() : null;
-                    bestDv = profile is int pf
-                        ? (string.IsNullOrEmpty(layer) ? $"DV P{pf}" : $"DV P{pf} {layer}")
-                        : "DV";
-                }
-                else if (status == "no-enhancement-layer") anyNoEl = true;
-                else if (status == "failed") anyFailed = true;
-                else if (status == "unknown") anyUnknown = true;
-            }
-            if (bestDv is not null) return new("dv", bestDv);
-            if (anyNoEl) return new("no-dv", null);
-            if (anyFailed) return new("failed", null);
-            if (anyUnknown) return new("unknown", null);
-            return new(anyProbe ? "unknown" : "pending", null);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return new("failed", null);
-        }
-    }
+    internal static DiscEditionStore.OverviewSummary SummarizeDiscForOverview(string discStateFolder, Guid sourceId, string? sourcePath)
+        => DiscEditionStore.SummarizeForSource(Path.Combine(discStateFolder, sourceId.ToString("N") + ".json"), sourcePath);
 
     private string StateFolder => Path.Combine(paths.DataPath, ScanTask.StateDirectory);
     private string DiscStateFolder => Path.Combine(paths.DataPath, DiscEditionStore.StateDirectory);

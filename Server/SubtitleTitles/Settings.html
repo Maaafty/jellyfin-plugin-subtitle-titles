@@ -1209,7 +1209,7 @@
       let busy = true;
       let sourceBusy = false;
       let loaded = false;
-      let textAvailable = true;
+      let toolsAvailable = true;
       let tasks = new Map();
       let liveState = { active: false, taskKind: null, doneItems: 0, totalItems: 0, currentItem: null, currentTrack: null, recent: [] };
       let userExpandedFeed = false;
@@ -1752,11 +1752,11 @@
 
       const updateActionButtons = () => {
         const disabled = busy || sourceBusy || !loaded || !activeSource;
-        sourceScanBtn.disabled = disabled || (textAvailable === false && !activeSource?.DiscItemId);
+        sourceScanBtn.disabled = disabled || (toolsAvailable === false && !activeSource?.DiscItemId);
       };
       const updateTopButtons = () => {
         saveButton.disabled = busy || !loaded;
-        runBtn.disabled = busy || !loaded || isAnyRunning() || textAvailable === false;
+        runBtn.disabled = busy || !loaded || isAnyRunning() || toolsAvailable === false;
         updateActionButtons();
       };
 
@@ -1852,7 +1852,7 @@
         if (ev.Type === 'scan_started') {
           liveState.active = true;
           liveState.taskKind = ev.TaskKind;
-          liveState.doneItems = 0;
+          liveState.doneItems = ev.DoneItems || 0;
           liveState.totalItems = ev.TotalItems || 0;
           liveState.currentItem = null;
           liveState.currentTrack = null;
@@ -2043,8 +2043,8 @@
           if (sched.status === 'fulfilled') tasks = sched.value;
           if (res.status === 'fulfilled') {
             const data = res.value;
-            textAvailable = data.TextAvailable;
-            bitmap.disabled = !data.BitmapAvailable;
+            toolsAvailable = data.ToolsAvailable;
+            bitmap.disabled = !toolsAvailable;
             catalog = data.Posters || [];
             resultsStatus.textContent = '';
             updateStats();
@@ -2131,7 +2131,7 @@
         actionStatus.textContent = t('actionRunning');
         updateActionButtons();
         try {
-          if (textAvailable || !target.DiscItemId) {
+          if (toolsAvailable || !target.DiscItemId) {
             const tracks = await ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(resultUrl + '/' + target.Id + '/Scan'), dataType: 'json' });
             if (sameId(activeSource?.Id, target.Id)) renderTracks(tracks);
           }

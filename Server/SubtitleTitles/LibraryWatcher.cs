@@ -155,7 +155,7 @@ internal sealed class LibraryWatcher(
             ct.ThrowIfCancellationRequested();
             if (!Guid.TryParse(source.Id, out var sourceId) || source.Path is not { } path) continue;
 
-            if (plugin.Tools.Available && (!autoConfig.EnableBitmapOcr || plugin.Tools.BitmapAvailable))
+            if (plugin.Tools.Available)
             {
                 try
                 {
