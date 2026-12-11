@@ -24,15 +24,17 @@ internal sealed class DiscSubtitleProbe
 
     internal static async Task<DiscSubtitleProbe> Read(string ffprobe, string path, IReadOnlyList<MediaStream> rows, CancellationToken ct)
     {
+        // 统一归一化 BDMV 根目录（兼容 Jellyfin 路径停在 .../BDMV 的条目），避免 libbluray 打开失败。
+        var discRoot = DiscVolume.FolderRoot(path) ?? path;
         // Use the same default bluray: input as Jellyfin. Capture the resolved playlist so the
         // native reader does not independently pick a title (e.g. when durations tie).
         var (output, diagnostics) = await Tool.RunWithDiagnostics(ffprobe,
             ["-hide_banner", "-v", "info", "-probesize", "16777216", "-analyzeduration", "5000000",
                 "-skip_estimate_duration_from_pts", "1", "-show_entries",
                 "format=format_name:stream=index,codec_type,codec_name,time_base,id:stream_tags=language:stream_disposition=default,forced,hearing_impaired",
-                "-of", "json", "bluray:" + path], ct, TimeSpan.FromSeconds(20)).ConfigureAwait(false);
+                "-of", "json", "bluray:" + discRoot], ct, TimeSpan.FromSeconds(20)).ConfigureAwait(false);
         var probe = Parse(output, diagnostics, rows);
-        probe._playlistSubtitles = DiscNavigator.ReadPlaylistSubtitlePids(path, probe.Playlist, ct);
+        probe._playlistSubtitles = DiscNavigator.ReadPlaylistSubtitlePids(discRoot, probe.Playlist, ct);
         return probe;
     }
 

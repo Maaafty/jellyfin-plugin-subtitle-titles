@@ -84,28 +84,47 @@ internal sealed class LibraryWatcher(
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
-            var plugin = Plugin.Instance;
-            if (plugin is null || !plugin.Configuration.AutoScanOnLibraryChange)
+            try
             {
-                _pending.Clear();
-                continue;
-            }
-            if (_pending.IsEmpty) continue;
-
-            var now = DateTimeOffset.UtcNow;
-            foreach (var entry in _pending.ToArray())
-            {
-                ct.ThrowIfCancellationRequested();
-                if (entry.Value > now) continue;
-                if (ScanCoordinator.IsFullSubtitleScanRunning || ScanCoordinator.IsFullDiscScanRunning) break;
-                if (!_pending.TryRemove(entry.Key, out var scheduledAt)) continue;
-                if (scheduledAt > DateTimeOffset.UtcNow)
+                var plugin = Plugin.Instance;
+                if (plugin is null || !plugin.Configuration.AutoScanOnLibraryChange)
                 {
-                    // 在取出前又收到新事件重置了防抖时间，放回队列继续等待。
-                    _pending.TryAdd(entry.Key, scheduledAt);
+                    _pending.Clear();
                     continue;
                 }
-                await ProcessItemAsync(entry.Key, plugin, ct).ConfigureAwait(false);
+                if (_pending.IsEmpty) continue;
+
+                var now = DateTimeOffset.UtcNow;
+                foreach (var entry in _pending.ToArray())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (entry.Value > now) continue;
+                    if (ScanCoordinator.IsFullSubtitleScanRunning || ScanCoordinator.IsFullDiscScanRunning) break;
+                    if (!_pending.TryRemove(entry.Key, out var scheduledAt)) continue;
+                    if (scheduledAt > DateTimeOffset.UtcNow)
+                    {
+                        // 在取出前又收到新事件重置了防抖时间，放回队列继续等待。
+                        _pending.TryAdd(entry.Key, scheduledAt);
+                        continue;
+                    }
+                    try
+                    {
+                        await ProcessItemAsync(entry.Key, plugin, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _log.LogWarning(ex, "Auto scan item failed: {ItemId}", entry.Key);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 顶层兜底防止偶发 I/O 或数据库锁异常永久终止后台自动增量扫描循环。
+                _log.LogWarning(ex, "Auto scan loop tick failed");
             }
         }
     }

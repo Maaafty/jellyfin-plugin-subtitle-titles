@@ -387,7 +387,8 @@ public sealed class PreviewController(
         };
         var task = new ScanTask(library, encoder, repository, paths, loggerFactory.CreateLogger<ScanTask>());
         bool ok = await task.ScanSingleSourceAsync(item, sourceId, singleConfig, ct).ConfigureAwait(false);
-        if (!ok) return NotFound();
+        if (!ok)
+            return plugin.Tools.Available ? NotFound() : StatusCode(StatusCodes.Status422UnprocessableEntity, "Bundled subtitle tools unavailable.");
         var refreshed = await GetTracks(sourceId, ct).ConfigureAwait(false);
         return refreshed.Result is NotFoundResult ? Array.Empty<Subtitle>() : refreshed;
     }
@@ -406,8 +407,7 @@ public sealed class PreviewController(
         var poster = item is Video { PrimaryVersionId: { } primaryId } ? library.GetItemById(primaryId) ?? item : item;
         Guid? imageId = poster.HasImage(ImageType.Primary) ? poster.Id : null;
         var fileName = Path.GetFileName(path);
-        bool standalone = !ScanProgressHub.IsActive;
-        if (standalone) ScanProgressHub.ScanStarted("disc", 1);
+        var runScope = ScanProgressHub.BeginStandaloneRun("disc", 1);
         ScanProgressHub.ItemStarted("disc", poster.Id, sourceId, imageId, item.Name, fileName, 0, 0, 1, "discProbe");
         string? bestDv = null;
         string discState = "no-dv";
@@ -445,7 +445,7 @@ public sealed class PreviewController(
         }
         finally
         {
-            if (standalone) ScanProgressHub.ScanFinished("disc", finishStatus, 1, 1);
+            ScanProgressHub.EndRun(runScope, "disc", finishStatus, 1, 1);
         }
     }
 

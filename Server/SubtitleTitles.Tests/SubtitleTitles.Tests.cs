@@ -298,12 +298,12 @@ public sealed class SubtitleRulesTests
         {
             var posterId = Guid.NewGuid();
             var sourceId = Guid.NewGuid();
-            ScanProgressHub.ScanStarted("subtitle", 3);
+            var runScope = ScanProgressHub.BeginFullRun("subtitle", 3);
             ScanProgressHub.ItemStarted("subtitle", posterId, sourceId, posterId, "超凡蜘蛛侠2", "asm2.mkv", 8, 0, 3, "bitmapOcr");
             ScanProgressHub.TrackStarted("subtitle", posterId, sourceId, "超凡蜘蛛侠2", "asm2.mkv", 9, 1, 8, "PGSSUB", "bitmapOcr");
             ScanProgressHub.TrackDone("subtitle", posterId, sourceId, "超凡蜘蛛侠2", "asm2.mkv", 9, 1, 8, "PGSSUB", "简体中文", "Full", "detected");
             ScanProgressHub.ItemDone("subtitle", posterId, sourceId, posterId, "超凡蜘蛛侠2", "asm2.mkv", 1, 3, detectedCount: 8, effectsCount: 1, issueCount: 0, subtitleState: "ok");
-            ScanProgressHub.ScanFinished("subtitle", "Completed", 3, 3);
+            ScanProgressHub.EndRun(runScope, "subtitle", "Completed", 3, 3);
 
             var types = new List<string>();
             while (reader.TryRead(out var ev)) types.Add(ev.Type);

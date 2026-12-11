@@ -196,6 +196,8 @@ internal static class DiscNavigator
             AudioTrack[]? audioTracks = null;
             string[]? subtitleLanguages = null;
             int[]? subtitlePids = null;
+            long bestStnTicks = -1;
+            int bestStnScore = -1;
             long ticks = 0, repeatedTicks = 0;
             for (int i = 0; i < count; i++)
             {
@@ -203,8 +205,9 @@ internal static class DiscNavigator
                 if (!TakeRecord(ref list, out var item) || item.Length < 20 || !TryClip(item, streams, out int id)) return null;
                 uint start = U32(item, 12), end = U32(item, 16);
                 if (end < start) return null;
-                ticks += end - start;
-                if (intervals?.Add((id, start, end)) == false) repeatedTicks += end - start;
+                long clipTicks = end - start;
+                ticks += clipTicks;
+                if (intervals?.Add((id, start, end)) == false) repeatedTicks += clipTicks;
                 clips[i] = streams is null ? Encoding.ASCII.GetString(item[..5]) : streams[id];
                 var key = keys.Slice(i * keySize, keySize);
                 item[..5].CopyTo(key);
@@ -215,9 +218,23 @@ internal static class DiscNavigator
                     if (item.Length < 34 || !OtherClips(item[34..], item[32], streams)) return null;
                     stnOffset = 34 + (item[32] - 1) * 10;
                 }
-                // 仅从首个含有效 STN_table 的 PlayItem 读取音轨与 PGS 字幕摘要，零外部进程开销。
-                if (audioTracks is null && stnOffset + 2 <= item.Length)
-                    ParseStnTable(item[stnOffset..], out audioTracks, out subtitleLanguages, out subtitlePids);
+                // 多 PlayItem 蓝光首片段可能是无音轨/无字幕的版权声明或片头 Logo，按含有效轨道优先 + 片段时长最长选取主正片 STN_table。
+                if (stnOffset + 2 <= item.Length)
+                {
+                    ParseStnTable(item[stnOffset..], out var itemAudio, out var itemSubs, out var itemPids);
+                    if (itemAudio is not null)
+                    {
+                        int score = (itemAudio.Length > 0 ? 2 : 0) + (itemPids is { Length: > 0 } ? 1 : 0);
+                        if (score > bestStnScore || (score == bestStnScore && clipTicks > bestStnTicks))
+                        {
+                            bestStnScore = score;
+                            bestStnTicks = clipTicks;
+                            audioTracks = itemAudio;
+                            subtitleLanguages = itemSubs;
+                            subtitlePids = itemPids;
+                        }
+                    }
+                }
             }
             if (ticks == 0) return null;
             for (int i = 0; i < subpaths; i++)

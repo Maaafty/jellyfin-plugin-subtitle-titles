@@ -421,14 +421,29 @@ public:
     std::vector<OcrLine> recognize(const uint8_t* gray, int w, int h) {
         std::vector<OcrLine> output;
         if (w < 8 || h < 8) return output;
-        auto boxes = detect_lines(gray, w, h);
+        constexpr size_t max_boxes_per_frame = 12; // 防止片尾多列演职员表一帧切出过多小框耗尽 NAS CPU 限额。
+        std::vector<TextBox> boxes;
+        try {
+            boxes = detect_lines(gray, w, h);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "PP-OCRv5 detect failed: %s\n", ex.what());
+            return output;
+        }
         // 若检测未框出任何行且图像本身呈单行字幕比例，直接整图送识别兜底。
         if (boxes.empty() && h <= 128 && w >= h) {
             boxes.push_back({0, 0, w, h});
         }
+        if (boxes.size() > max_boxes_per_frame) {
+            boxes.resize(max_boxes_per_frame);
+        }
         for (const auto& box : boxes) {
-            if (auto line = recognize_crop(gray, w, h, box); line && !line->text.empty()) {
-                output.push_back(std::move(*line));
+            if (Limits::cpu_ms() >= cpu_budget_ms) break;
+            try {
+                if (auto line = recognize_crop(gray, w, h, box); line && !line->text.empty()) {
+                    output.push_back(std::move(*line));
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "PP-OCRv5 crop failed: %s\n", ex.what());
             }
         }
         return output;
@@ -679,6 +694,7 @@ void emit_ocr(OcrEngine& ocr, const uint8_t* pixels, int w, int h,
     }
     if (!first) {
         std::putchar('\f');
+        std::fflush(stdout); // 逐帧立即刷盘，防止后续帧超时退出时丢失前面已识别出的文本。
         ++readable;
     }
     limits.pace();

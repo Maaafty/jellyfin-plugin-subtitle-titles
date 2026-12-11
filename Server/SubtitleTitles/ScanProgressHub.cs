@@ -13,7 +13,10 @@ public static class ScanProgressHub
     private static readonly Lock Gate = new();
     private static readonly ConcurrentDictionary<Guid, Channel<ScanEvent>> Subscribers = new();
     private static readonly LinkedList<ScanEvent> Recent = new();
+    private static readonly AsyncLocal<long> CurrentRunId = new();
     private static long _sequence;
+    private static long _nextRunId;
+    private static long _activeRunId;
     private static bool _active;
     private static string? _taskKind;
     private static int _doneItems;
@@ -21,6 +24,9 @@ public static class ScanProgressHub
     private static ScanEvent? _currentItem;
     private static ScanEvent? _currentTrack;
     private static long _lastSkipTick;
+
+    /// 标识一次扫描进度作用域；全库扫描运行时，并发单源/自动增量扫描进入静默作用域不覆盖全局看板。
+    internal readonly record struct RunScope(long RunId, long PreviousRunId, bool OwnsProgress);
 
     public sealed record ScanEvent(
         long Seq,
@@ -94,11 +100,15 @@ public static class ScanProgressHub
         lock (Gate) return CaptureSnapshotLocked();
     }
 
-    internal static void ScanStarted(string taskKind, int totalItems)
+    internal static RunScope BeginFullRun(string taskKind, int totalItems)
     {
+        long previous = CurrentRunId.Value;
+        long runId;
         ScanEvent ev;
         lock (Gate)
         {
+            runId = ++_nextRunId;
+            _activeRunId = runId;
             _active = true;
             _taskKind = taskKind;
             _doneItems = 0;
@@ -109,15 +119,78 @@ public static class ScanProgressHub
             ev = NextLocked("scan_started", taskKind, doneItems: 0, totalItems: _totalItems);
             AddRecentLocked(ev);
         }
+        CurrentRunId.Value = runId;
         Broadcast(ev);
+        return new(runId, previous, OwnsProgress: true);
+    }
+
+    internal static RunScope BeginStandaloneRun(string taskKind, int totalItems)
+    {
+        long previous = CurrentRunId.Value;
+        long runId;
+        ScanEvent? ev = null;
+        bool owns = false;
+        lock (Gate)
+        {
+            if (!_active)
+            {
+                runId = ++_nextRunId;
+                _activeRunId = runId;
+                _active = true;
+                _taskKind = taskKind;
+                _doneItems = 0;
+                _totalItems = Math.Max(0, totalItems);
+                _currentItem = null;
+                _currentTrack = null;
+                Recent.Clear();
+                ev = NextLocked("scan_started", taskKind, doneItems: 0, totalItems: _totalItems);
+                AddRecentLocked(ev);
+                owns = true;
+            }
+            else
+            {
+                runId = -1;
+            }
+        }
+        CurrentRunId.Value = runId;
+        if (ev is not null) Broadcast(ev);
+        return new(runId, previous, owns);
+    }
+
+    internal static void EndRun(RunScope scope, string taskKind, string status, int doneItems, int totalItems, string? detail = null)
+    {
+        CurrentRunId.Value = scope.PreviousRunId;
+        if (!scope.OwnsProgress) return;
+        ScanEvent? ev = null;
+        lock (Gate)
+        {
+            if (_activeRunId != scope.RunId) return;
+            _active = false;
+            _activeRunId = 0;
+            _doneItems = doneItems;
+            _totalItems = Math.Max(_totalItems, totalItems);
+            _currentItem = null;
+            _currentTrack = null;
+            ev = NextLocked("scan_finished", taskKind, doneItems: _doneItems, totalItems: _totalItems,
+                status: status, detail: detail);
+            AddRecentLocked(ev);
+        }
+        if (ev is not null) Broadcast(ev);
+    }
+
+    private static bool CanEmitLocked()
+    {
+        long runId = CurrentRunId.Value;
+        return runId == 0 || (runId > 0 && runId == _activeRunId);
     }
 
     internal static void ItemStarted(string taskKind, Guid posterId, Guid sourceId, Guid? imageId,
         string title, string? file, int trackTotal, int doneItems, int totalItems, string? phase = null)
     {
-        ScanEvent ev;
+        ScanEvent? ev = null;
         lock (Gate)
         {
+            if (!CanEmitLocked()) return;
             if (_active && _taskKind == taskKind)
             {
                 _doneItems = doneItems;
@@ -129,15 +202,16 @@ public static class ScanProgressHub
             _currentItem = ev;
             _currentTrack = null;
         }
-        Broadcast(ev);
+        if (ev is not null) Broadcast(ev);
     }
 
     internal static void TrackStarted(string taskKind, Guid posterId, Guid sourceId, string title, string? file,
         int? trackIndex, int trackDone, int trackTotal, string? codec, string phase, string? detail = null)
     {
-        ScanEvent ev;
+        ScanEvent? ev = null;
         lock (Gate)
         {
+            if (!CanEmitLocked()) return;
             ev = NextLocked("track_started", taskKind, posterId: posterId, sourceId: sourceId,
                 imageId: _currentItem?.ImageId, title: title, file: file,
                 doneItems: _doneItems, totalItems: _totalItems,
@@ -145,16 +219,17 @@ public static class ScanProgressHub
                 codec: codec, phase: phase, detail: detail);
             _currentTrack = ev;
         }
-        Broadcast(ev);
+        if (ev is not null) Broadcast(ev);
     }
 
     internal static void TrackDone(string taskKind, Guid posterId, Guid sourceId, string title, string? file,
         int? trackIndex, int trackDone, int trackTotal, string? codec, string? detectedTitle,
         string? effects, string status, bool reused = false, string? detail = null)
     {
-        ScanEvent ev;
+        ScanEvent? ev = null;
         lock (Gate)
         {
+            if (!CanEmitLocked()) return;
             ev = NextLocked("track_done", taskKind, posterId: posterId, sourceId: sourceId,
                 imageId: _currentItem?.ImageId, title: title, file: file,
                 doneItems: _doneItems, totalItems: _totalItems,
@@ -164,7 +239,7 @@ public static class ScanProgressHub
             _currentTrack = ev;
             AddRecentLocked(ev);
         }
-        Broadcast(ev);
+        if (ev is not null) Broadcast(ev);
     }
 
     internal static void ItemDone(string taskKind, Guid posterId, Guid sourceId, Guid? imageId,
@@ -173,9 +248,10 @@ public static class ScanProgressHub
         string? subtitleState = null, string? discState = null, string? dolbyVisionLabel = null,
         string? detail = null, bool recordInFeed = true)
     {
-        ScanEvent ev;
+        ScanEvent? ev = null;
         lock (Gate)
         {
+            if (!CanEmitLocked()) return;
             if (_active && _taskKind == taskKind)
             {
                 _doneItems = doneItems;
@@ -193,7 +269,7 @@ public static class ScanProgressHub
             }
             if (recordInFeed) AddRecentLocked(ev);
         }
-        Broadcast(ev);
+        if (ev is not null) Broadcast(ev);
     }
 
     /// <summary>
@@ -205,7 +281,7 @@ public static class ScanProgressHub
         ScanEvent? ev = null;
         lock (Gate)
         {
-            if (!_active || _taskKind != taskKind) return;
+            if (!CanEmitLocked() || !_active || _taskKind != taskKind) return;
             _doneItems = doneItems;
             _totalItems = Math.Max(_totalItems, totalItems);
             if (now - _lastSkipTick < 120 && doneItems < _totalItems) return;
@@ -213,23 +289,6 @@ public static class ScanProgressHub
             ev = NextLocked("progress", taskKind, doneItems: _doneItems, totalItems: _totalItems);
         }
         if (ev is not null) Broadcast(ev);
-    }
-
-    internal static void ScanFinished(string taskKind, string status, int doneItems, int totalItems, string? detail = null)
-    {
-        ScanEvent ev;
-        lock (Gate)
-        {
-            _active = false;
-            _doneItems = doneItems;
-            _totalItems = Math.Max(_totalItems, totalItems);
-            _currentItem = null;
-            _currentTrack = null;
-            ev = NextLocked("scan_finished", taskKind, doneItems: _doneItems, totalItems: _totalItems,
-                status: status, detail: detail);
-            AddRecentLocked(ev);
-        }
-        Broadcast(ev);
     }
 
     private static Snapshot CaptureSnapshotLocked() => new(

@@ -98,6 +98,140 @@ public sealed class DiscNavigatorTests
         }
     }
 
+    [Fact]
+    public void DiscNavigatorSkipsSilentLeadingLogoPlayItemAndUsesFeatureStnTable()
+    {
+        // 首个 PlayItem 为 3 秒无音轨/无字幕版权 Logo，第 2 个 PlayItem 才是正片（含 TrueHD 音轨与中英双 PGS）。
+        var silentIntro = BuildPlayItem("00000", inTime: 0, outTime: 3 * 45_000, [], []);
+        var mainFeature = BuildPlayItem(
+            "00001",
+            inTime: 0,
+            outTime: 5400 * 45_000,
+            [(0x83, 6, "eng")],
+            ["zho", "eng"]);
+
+        var playlistSection = new List<byte> { 0x00, 0x00 };
+        WriteU16(playlistSection, 2);
+        WriteU16(playlistSection, 0);
+        WriteU16(playlistSection, (ushort)silentIntro.Count);
+        playlistSection.AddRange(silentIntro);
+        WriteU16(playlistSection, (ushort)mainFeature.Count);
+        playlistSection.AddRange(mainFeature);
+
+        var marksSection = new List<byte>();
+        WriteU16(marksSection, 1);
+        marksSection.Add(0x00);
+        marksSection.Add(0x01);
+        WriteU16(marksSection, 1);
+        WriteU32(marksSection, 0);
+        WriteU16(marksSection, 0xFFFF);
+        WriteU32(marksSection, 0);
+
+        uint listAddress = 40;
+        uint markAddress = listAddress + 4 + (uint)playlistSection.Count;
+        var mpls = new List<byte>();
+        mpls.AddRange("MPLS0300"u8.ToArray());
+        WriteU32(mpls, listAddress);
+        WriteU32(mpls, markAddress);
+        WriteU32(mpls, 0);
+        mpls.AddRange(new byte[20]);
+        WriteU32(mpls, (uint)playlistSection.Count);
+        mpls.AddRange(playlistSection);
+        WriteU32(mpls, (uint)marksSection.Count);
+        mpls.AddRange(marksSection);
+
+        var volume = new MemoryDiscVolume(new Dictionary<string, byte[]>
+        {
+            ["BDMV/PLAYLIST/00800.mpls"] = mpls.ToArray(),
+            ["BDMV/STREAM/00000.m2ts"] = new byte[192],
+            ["BDMV/STREAM/00001.m2ts"] = new byte[192],
+        });
+
+        var editions = DiscNavigator.Read(volume, CancellationToken.None);
+        var edition = Assert.Single(editions);
+        Assert.Equal("00800.mpls", edition.Playlist);
+        Assert.Single(edition.AudioTracks!);
+        Assert.Equal("eng", edition.AudioTracks![0].Language);
+        Assert.Equal(["zho", "eng"], edition.SubtitleLanguages!);
+        Assert.Equal([0x1200, 0x1201], edition.SubtitlePids!);
+    }
+
+    [Fact]
+    public async Task ScanProgressHubIsolatesConcurrentStandaloneFromFullRun()
+    {
+        var fullScope = ScanProgressHub.BeginFullRun("subtitle", totalItems: 10);
+        try
+        {
+            var fullPoster = Guid.NewGuid();
+            var fullSource = Guid.NewGuid();
+            ScanProgressHub.ItemStarted("subtitle", fullPoster, fullSource, null, "FullMovie", "full.mkv", 2, doneItems: 3, totalItems: 10, "textSample");
+
+            // 并发独立单源任务在异步子上下文启动与结束，不得覆写全库进度或提前停止全库看板。
+            await Task.Run(() =>
+            {
+                var standaloneScope = ScanProgressHub.BeginStandaloneRun("subtitle", totalItems: 1);
+                Assert.False(standaloneScope.OwnsProgress);
+                ScanProgressHub.ItemStarted("subtitle", Guid.NewGuid(), Guid.NewGuid(), null, "Single", "single.mkv", 1, doneItems: 0, totalItems: 1, "textSample");
+                ScanProgressHub.ItemDone("subtitle", Guid.NewGuid(), Guid.NewGuid(), null, "Single", "single.mkv", doneItems: 1, totalItems: 1);
+                ScanProgressHub.EndRun(standaloneScope, "subtitle", "Completed", 1, 1);
+            });
+
+            var snap = ScanProgressHub.GetSnapshot();
+            Assert.True(snap.Active);
+            Assert.Equal(3, snap.DoneItems);
+            Assert.Equal(10, snap.TotalItems);
+            Assert.Equal("FullMovie", snap.CurrentItem?.Title);
+        }
+        finally
+        {
+            ScanProgressHub.EndRun(fullScope, "subtitle", "Completed", 10, 10);
+        }
+
+        Assert.False(ScanProgressHub.IsActive);
+    }
+
+    private static List<byte> BuildPlayItem(
+        string clipName,
+        uint inTime,
+        uint outTime,
+        (byte Codec, int Channels, string Lang)[] audioEntries,
+        string[] subtitleLanguages)
+    {
+        var stnBody = new List<byte>
+        {
+            0x00, 0x00,
+            1,
+            (byte)audioEntries.Length,
+            (byte)subtitleLanguages.Length,
+            0, 0, 0, 0, 0,
+            0, 0, 0, 0
+        };
+        AppendStnStream(stnBody, [0x01, 0x10, 0x11], [0x24, 0x00, 0x00]);
+        for (int i = 0; i < audioEntries.Length; i++)
+        {
+            var (codec, channels, lang) = audioEntries[i];
+            byte channelByte = (byte)((channels << 4) | 0x01);
+            AppendStnStream(stnBody, [0x01, 0x11, (byte)i],
+                [codec, channelByte, (byte)lang[0], (byte)lang[1], (byte)lang[2]]);
+        }
+        for (int i = 0; i < subtitleLanguages.Length; i++)
+        {
+            var lang = subtitleLanguages[i];
+            AppendStnStream(stnBody, [0x01, 0x12, (byte)i],
+                [0x90, (byte)lang[0], (byte)lang[1], (byte)lang[2]]);
+        }
+        var playItem = new List<byte>();
+        playItem.AddRange(Encoding.ASCII.GetBytes(clipName));
+        playItem.AddRange("M2TS"u8.ToArray());
+        playItem.AddRange([0x00, 0x00, 0x00]);
+        WriteU32(playItem, inTime);
+        WriteU32(playItem, outTime);
+        playItem.AddRange(new byte[12]);
+        WriteU16(playItem, (ushort)stnBody.Count);
+        playItem.AddRange(stnBody);
+        return playItem;
+    }
+
     private static byte[] BuildMinimalMpls(
         string clipName,
         uint inTime,

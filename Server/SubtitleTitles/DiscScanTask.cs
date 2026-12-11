@@ -34,7 +34,7 @@ public sealed class DiscScanTask(ILibraryManager library, IMediaEncoder encoder,
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Limit = 200 };
         int total = library.GetCount(query), done = 0;
         var seen = new HashSet<Guid>();
-        ScanProgressHub.ScanStarted("disc", total);
+        var runScope = ScanProgressHub.BeginFullRun("disc", total);
         string finishStatus = "Completed";
         try
         {
@@ -107,7 +107,7 @@ public sealed class DiscScanTask(ILibraryManager library, IMediaEncoder encoder,
         }
         finally
         {
-            ScanProgressHub.ScanFinished("disc", finishStatus, done, total);
+            ScanProgressHub.EndRun(runScope, "disc", finishStatus, done, total);
         }
     }
 }

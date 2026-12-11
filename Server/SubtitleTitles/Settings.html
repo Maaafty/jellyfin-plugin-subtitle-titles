@@ -2130,10 +2130,16 @@
         actionStatus.textContent = t('actionRunning');
         updateActionButtons();
         try {
-          const tracks = await ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(resultUrl + '/' + target.Id + '/Scan'), dataType: 'json' });
-          if (sameId(activeSource?.Id, target.Id)) renderTracks(tracks);
+          if (textAvailable || !target.DiscItemId) {
+            const tracks = await ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl(resultUrl + '/' + target.Id + '/Scan'), dataType: 'json' });
+            if (sameId(activeSource?.Id, target.Id)) renderTracks(tracks);
+          }
           if (target.DiscItemId) {
-            const discData = await ApiClient.getJSON(ApiClient.getUrl(resultUrl + '/' + target.DiscItemId + '/' + target.Id + '/Disc'));
+            const discData = await ApiClient.ajax({
+              type: 'POST',
+              url: ApiClient.getUrl(resultUrl + '/' + target.DiscItemId + '/' + target.Id + '/Disc/Scan'),
+              dataType: 'json'
+            });
             if (sameId(activeSource?.Id, target.Id)) renderDisc(discData);
           }
           actionStatus.textContent = t('actionDone');

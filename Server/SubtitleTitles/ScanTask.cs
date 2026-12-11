@@ -80,7 +80,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         int count = library.GetCount(query), done = 0;
         var visited = new HashSet<Guid>();
         var reuse = config.ReuseSeasonSubtitles ? new SeasonReuse() : null;
-        ScanProgressHub.ScanStarted("subtitle", count);
+        var runScope = ScanProgressHub.BeginFullRun("subtitle", count);
         string finishStatus = "Completed";
         try
         {
@@ -120,7 +120,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         }
         finally
         {
-            ScanProgressHub.ScanFinished("subtitle", finishStatus, done, count);
+            ScanProgressHub.EndRun(runScope, "subtitle", finishStatus, done, count);
         }
     }
 
@@ -131,19 +131,29 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     {
         var plugin = Plugin.Instance ?? throw new InvalidOperationException("Plugin not initialized");
         var tools = plugin.Tools;
-        if (!tools.Available || (config.EnableBitmapOcr && !tools.BitmapAvailable))
-            throw new InvalidOperationException("The bundled subtitle tools are missing or incompatible.");
+        if (!tools.Available)
+            return false;
+        // 缺少位图 OCR 模型时降级为仅扫描文本字幕并把位图轨标为未启用，避免整条单源请求 500 崩溃。
+        var effectiveConfig = config.EnableBitmapOcr && !tools.BitmapAvailable
+            ? new PluginConfiguration
+            {
+                LibraryIds = config.LibraryIds,
+                EnableBitmapOcr = false,
+                ReuseSeasonSubtitles = config.ReuseSeasonSubtitles,
+                AutoScanOnLibraryChange = config.AutoScanOnLibraryChange,
+                AutoScanDelaySeconds = config.AutoScanDelaySeconds,
+            }
+            : config;
         var sources = item.GetMediaSources(false);
         var source = sources.FirstOrDefault(entry => Guid.TryParse(entry.Id, out var id) && id == sourceId);
         if (source is null) return false;
         var state = Path.Combine(paths.DataPath, StateDirectory);
         Directory.CreateDirectory(state);
-        bool standalone = !ScanProgressHub.IsActive;
-        if (standalone) ScanProgressHub.ScanStarted("subtitle", 1);
+        var runScope = ScanProgressHub.BeginStandaloneRun("subtitle", 1);
         string status = "Completed";
         try
         {
-            await ScanMediaSourceAsync(item, source, sources.Count, state, config, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
+            await ScanMediaSourceAsync(item, source, sources.Count, state, effectiveConfig, tools, reuse: null, doneItems: 0, totalItems: 1, ct).ConfigureAwait(false);
             return true;
         }
         catch (OperationCanceledException)
@@ -158,7 +168,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
         }
         finally
         {
-            if (standalone) ScanProgressHub.ScanFinished("subtitle", status, 1, 1);
+            ScanProgressHub.EndRun(runScope, "subtitle", status, 1, 1);
         }
     }
 
@@ -455,7 +465,7 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                     {
                         var sampled = disc is null
                             ? await tools.ReadBitmap(input.Path, input.Stream.IsExternal ? -1 : input.Stream.Index, duration, ct).ConfigureAwait(false)
-                            : await tools.ReadDiscBitmap(path, disc.Playlist, disc.Pid(input.Stream.Index), duration, ct).ConfigureAwait(false);
+                            : await tools.ReadDiscBitmap(DiscVolume.FolderRoot(path) ?? path, disc.Playlist, disc.Pid(input.Stream.Index), duration, ct).ConfigureAwait(false);
                         var (detected, languages) = await Recognition.DetectBitmap(sampled.Images, tools, work, ct).ConfigureAwait(false);
                         // 全部轨道均完成 OCR 与片头特效实测；仅在模型无法辨认文字（如泰/俄/希/韩等非中英日文字）时，
                         // 用蓝光原盘 .mpls STN_table 官方语种兜底，既不跳过任何轨道，也避免满屏证据不足。
