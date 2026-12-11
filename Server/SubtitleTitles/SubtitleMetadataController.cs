@@ -32,7 +32,7 @@ public sealed class SubtitleMetadataController(
         string? DetectedLanguages,
         string Status);
 
-    public sealed record InspectionCatalog(TrackInspection[] Tracks);
+    public sealed record InspectionCatalog(TrackInspection[] Tracks, string? DiscPlaylist = null);
 
     [HttpGet]
     public async Task<ActionResult<InspectionCatalog>> Get(Guid itemId, Guid sourceId, CancellationToken ct)
@@ -71,7 +71,7 @@ public sealed class SubtitleMetadataController(
                 described.Status));
         }
 
-        return new InspectionCatalog(inspections.ToArray());
+        return new InspectionCatalog(inspections.ToArray(), record.DiscPlaylist);
     }
 
     private bool HasAccessToSource(Guid itemId, Guid sourceId)

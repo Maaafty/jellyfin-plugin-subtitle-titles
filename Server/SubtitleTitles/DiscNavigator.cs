@@ -295,8 +295,8 @@ internal static class DiscNavigator
         {
             if (!SkipStnStream(ref cursor, out var attrs)) return;
             if (attrs.Length < 4 || attrs[0] != 0x90) continue;
-            if (ReadLanguageCode(attrs.Slice(1, 3)) is { } language)
-                subtitles.Add(language);
+            // 保留每条有效 PGS 轨位（无语言码时存空串），保证与播放器内完整字幕轨列表 1:1 对齐。
+            subtitles.Add(ReadLanguageCode(attrs.Slice(1, 3)) ?? "");
         }
 
         audioTracks = audio.ToArray();

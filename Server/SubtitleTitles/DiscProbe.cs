@@ -279,12 +279,14 @@ internal static class DiscProbe
     }
 
     /// <summary>
-    /// 解析 rpu_nal_prefix (0x19) 之后的 RPU 头位流，按 disable_residual_flag 区分 FEL 与 MEL。
+    /// 解析 rpu_nal_prefix (0x19) 之后的完整 RPU 头、mapping 与 NLQ 参数，参照 dovi_tool 规范区分 Profile 7 FEL 与 MEL；
+    /// 证据不足或无法解析 NLQ 时返回 null（仅报告 Profile 7，不误标 FEL）。
     /// </summary>
     internal static string? ParseRpuHeaderEnhancementLayer(ReadOnlySpan<byte> escapedPayload)
     {
-        // RPU 头仅需前几十字节，先剥离 HEVC 防竞争字节（00 00 03 -> 00 00）。
-        Span<byte> rbsp = stackalloc byte[64];
+        // 剥离 HEVC 防竞争字节（00 00 03 -> 00 00），上限 4KB 足以覆盖完整 RPU。
+        int maxLen = Math.Min(escapedPayload.Length, 4096);
+        byte[] rbsp = new byte[maxLen];
         int length = 0;
         int zeros = 0;
         for (int i = 0; i < escapedPayload.Length && length < rbsp.Length; i++)
@@ -299,30 +301,136 @@ internal static class DiscProbe
             zeros = current == 0x00 ? zeros + 1 : 0;
         }
 
-        var reader = new BitReader(rbsp[..length]);
+        var reader = new BitReader(rbsp.AsSpan(0, length));
         if (!reader.TryReadBits(6, out uint rpuType) || rpuType != 2) return null;
         if (!reader.TryReadBits(11, out uint rpuFormat)) return null;
-        if (!reader.TryReadBits(4, out _)) return null; // vdr_rpu_profile
+        if (!reader.TryReadBits(4, out uint vdrRpuProfile)) return null;
         if (!reader.TryReadBits(4, out _)) return null; // vdr_rpu_level
         if (!reader.TryReadBit(out bool seqInfoPresent) || !seqInfoPresent) return null;
 
         if (!reader.TryReadBit(out _)) return null; // chroma_resampling_explicit_filter_flag
         if (!reader.TryReadBits(2, out uint coeffDataType)) return null;
-        if (coeffDataType == 0 && !reader.TryReadUe(out _)) return null; // coefficient_log2_denom
+        uint coeffLog2Denom = 0;
+        if (coeffDataType == 0 && !reader.TryReadUe(out coeffLog2Denom)) return null;
+        int coeffBits = coeffDataType switch
+        {
+            0 when coeffLog2Denom <= 23 => (int)coeffLog2Denom,
+            1 => 32,
+            _ => -1,
+        };
+        if (coeffBits < 0) return null;
         if (!reader.TryReadBits(2, out _)) return null; // vdr_rpu_normalized_idc
         if (!reader.TryReadBit(out _)) return null; // bl_video_full_range_flag
 
         if ((rpuFormat & 0x700) != 0) return null;
-        if (!reader.TryReadUe(out _)) return null; // bl_bit_depth_minus8
-        if (!reader.TryReadUe(out _)) return null; // el_bit_depth_minus8
+        if (!reader.TryReadUe(out uint blBitDepthMinus8) || blBitDepthMinus8 > 8) return null;
+        if (!reader.TryReadUe(out uint rawElBitDepth)) return null;
+        uint elBitDepthMinus8 = rawElBitDepth & 0xFF;
+        if (elBitDepthMinus8 > 8) return null;
         if (!reader.TryReadUe(out _)) return null; // vdr_bit_depth_minus8
         if (!reader.TryReadBit(out _)) return null; // spatial_resampling_filter_flag
         if (!reader.TryReadBits(3, out _)) return null; // reserved_zero_3bits
         if (!reader.TryReadBit(out bool elSpatialResampling)) return null;
         if (!reader.TryReadBit(out bool disableResidual)) return null;
 
+        if (!reader.TryReadBit(out _)) return null; // vdr_dm_metadata_present_flag
+        if (!reader.TryReadBit(out bool usePrevVdrRpu)) return null;
+        if (usePrevVdrRpu) return null; // 复用前帧参数，不含本帧 NLQ，继续检查下一个 RPU 包。
+
         if (disableResidual) return "MEL";
-        return elSpatialResampling ? "FEL" : null;
+        if (vdrRpuProfile != 1 || !elSpatialResampling) return null;
+
+        // 解析 rpu_data_mapping：跳过 3 通道重塑曲线，定位到末尾的 rpu_data_nlq。
+        int blBits = (int)(blBitDepthMinus8 + 8);
+        int elBits = (int)(elBitDepthMinus8 + 8);
+        if (!reader.TryReadUe(out _)) return null; // vdr_rpu_id
+        if (!reader.TryReadUe(out _)) return null; // mapping_color_space
+        if (!reader.TryReadUe(out _)) return null; // mapping_chroma_format_idc
+
+        Span<int> numPieces = stackalloc int[3];
+        for (int cmp = 0; cmp < 3; cmp++)
+        {
+            if (!reader.TryReadUe(out uint pivotsMinus2) || pivotsMinus2 >= 9) return null;
+            int pivotCount = (int)pivotsMinus2 + 2;
+            numPieces[cmp] = (int)pivotsMinus2 + 1;
+            for (int i = 0; i < pivotCount; i++)
+                if (!reader.TryReadBits(blBits, out _)) return null;
+        }
+
+        // Profile 7 NLQ 头
+        if (!reader.TryReadBits(3, out uint nlqMethodIdc) || nlqMethodIdc != 0) return null;
+        for (int i = 0; i < 2; i++)
+            if (!reader.TryReadBits(blBits, out _)) return null; // nlq_pred_pivot_value[2]
+
+        if (!reader.TryReadUe(out _)) return null; // num_x_partitions_minus1
+        if (!reader.TryReadUe(out _)) return null; // num_y_partitions_minus1
+
+        for (int cmp = 0; cmp < 3; cmp++)
+        {
+            for (int piece = 0; piece < numPieces[cmp]; piece++)
+            {
+                if (!reader.TryReadUe(out uint mappingIdc)) return null;
+                if (mappingIdc == 0)
+                {
+                    // MAPPING_POLYNOMIAL
+                    if (!reader.TryReadUe(out uint polyOrderMinus1) || polyOrderMinus1 > 1) return null;
+                    bool linearInterp = false;
+                    if (polyOrderMinus1 == 0 && !reader.TryReadBit(out linearInterp)) return null;
+                    if (polyOrderMinus1 == 0 && linearInterp) return null;
+                    int coefCount = (int)polyOrderMinus1 + 2;
+                    for (int j = 0; j < coefCount; j++)
+                    {
+                        if (coeffDataType == 0 && !reader.TryReadUe(out _)) return null; // se(v) 与 ue(v) 同比特数
+                        if (coeffBits > 0 && !reader.TryReadBits(coeffBits, out _)) return null;
+                    }
+                }
+                else if (mappingIdc == 1)
+                {
+                    // MAPPING_MMR
+                    if (!reader.TryReadBits(2, out uint mmrOrderMinus1) || mmrOrderMinus1 > 2) return null;
+                    if (coeffDataType == 0 && !reader.TryReadUe(out _)) return null; // mmr_constant_int
+                    if (coeffBits > 0 && !reader.TryReadBits(coeffBits, out _)) return null; // mmr_constant
+                    int orderCount = (int)mmrOrderMinus1 + 1;
+                    for (int j = 0; j < orderCount; j++)
+                    {
+                        for (int k = 0; k < 7; k++)
+                        {
+                            if (coeffDataType == 0 && !reader.TryReadUe(out _)) return null;
+                            if (coeffBits > 0 && !reader.TryReadBits(coeffBits, out _)) return null;
+                        }
+                    }
+                }
+                else
+                {
+                    return null;
+                }
+            }
+        }
+
+        // 解析 rpu_data_nlq：与 dovi_tool::RpuDataNlq::is_mel 完全一致。
+        bool allMel = true;
+        for (int cmp = 0; cmp < 3; cmp++)
+        {
+            if (!reader.TryReadBits(elBits, out uint nlqOffset)) return null;
+            uint vdrInMaxInt = 0;
+            if (coeffDataType == 0 && !reader.TryReadUe(out vdrInMaxInt)) return null;
+            uint vdrInMax = 0;
+            if (coeffBits > 0 && !reader.TryReadBits(coeffBits, out vdrInMax)) return null;
+
+            uint slopeInt = 0, slope = 0, thresholdInt = 0, threshold = 0;
+            if (coeffDataType == 0 && !reader.TryReadUe(out slopeInt)) return null;
+            if (coeffBits > 0 && !reader.TryReadBits(coeffBits, out slope)) return null;
+            if (coeffDataType == 0 && !reader.TryReadUe(out thresholdInt)) return null;
+            if (coeffBits > 0 && !reader.TryReadBits(coeffBits, out threshold)) return null;
+
+            if (nlqOffset != 0 || vdrInMaxInt != 1 || vdrInMax != 0
+                || slopeInt != 0 || slope != 0 || thresholdInt != 0 || threshold != 0)
+            {
+                allMel = false;
+            }
+        }
+
+        return allMel ? "MEL" : "FEL";
     }
 
     private static byte[] ExtractHexDumpBytes(string dump)

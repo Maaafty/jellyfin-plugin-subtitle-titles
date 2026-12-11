@@ -16,7 +16,7 @@ public sealed record DiscEditionCatalog(DiscEdition[] Editions);
 internal sealed class DiscEditionStore(string dataPath)
 {
     internal const string StateDirectory = "mafty-disc-editions-v1";
-    private const int CurrentProbeVersion = 4;
+    private const int CurrentProbeVersion = 5;
     private readonly string _folder = Path.Combine(dataPath, StateDirectory);
 
     private sealed record Probe(string Fingerprint, DiscProbe.Result Result, int Version = 1);
@@ -36,7 +36,8 @@ internal sealed class DiscEditionStore(string dataPath)
             using var volume = DiscVolume.OpenVolume(path);
             if (volume is null) return new([]);
             editions = DiscNavigator.Read(volume, ct);
-            if (navStamp is not null)
+            // 目录复制未完成时可能暂时读出空列表，不把空结果持久化以免锁死后续访问。
+            if (navStamp is not null && editions.Length > 0)
             {
                 try
                 {
@@ -105,9 +106,7 @@ internal sealed class DiscEditionStore(string dataPath)
     private static bool NeedsProbeRefresh(Probe cached) =>
         cached.Version < CurrentProbeVersion
         && (cached.Result.Status == "unknown"
-            || (cached.Result.Status == "confirmed"
-                && cached.Result.Profile == 7
-                && cached.Result.EnhancementLayer is null)
+            || (cached.Result.Status == "confirmed" && cached.Result.Profile == 7)
             || (cached.Result.VideoCodec is null && cached.Result.Width is null));
 
     private static DiscEdition ToPublicEdition(DiscNavigator.Edition edition, DiscProbe.Result? result)
@@ -165,13 +164,14 @@ internal sealed class DiscEditionStore(string dataPath)
         if (DiscVolume.FolderRoot(path) is not { } root)
         {
             var stamp = DiscVolume.Stamp.Read(path);
-            return stamp is null ? null : FormattableString.Invariant($"iso\n{stamp.Path}\n{stamp.Size}\n{stamp.Modified}");
+            return stamp is null ? null : FormattableString.Invariant($"iso-v2\n{stamp.Path}\n{stamp.Size}\n{stamp.Modified}");
         }
 
-        var fields = new StringBuilder("bdmv\n").Append(root).Append('\n');
+        var fields = new StringBuilder("bdmv-v2\n").Append(root).Append('\n');
         AppendOptional(Path.Combine(root, "BDMV", "index.bdmv"));
         AppendOptional(Path.Combine(root, "BDMV", "MovieObject.bdmv"));
         AppendDirectory(Path.Combine(root, "BDMV", "PLAYLIST"), "*.mpls");
+        AppendDirectory(Path.Combine(root, "BDMV", "STREAM"), "*.m2ts");
         AppendJarMetadata(Path.Combine(root, "BDMV", "JAR"));
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fields.ToString())));
 

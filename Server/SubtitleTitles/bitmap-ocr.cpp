@@ -530,17 +530,48 @@ private:
             }
         }
 
-        // 按从上到下、同行从左到右排序，并合并同一行内紧邻的碎片框。
+        // 先按纵向中心严格弱序排序并聚成行，再在每行内按横坐标排序，避免 std::sort 比较器违反传递性导致 UB。
         std::sort(boxes.begin(), boxes.end(), [](const TextBox& a, const TextBox& b) {
-            const int ay = (a.y0 + a.y1) / 2;
-            const int by = (b.y0 + b.y1) / 2;
-            const int min_h = std::min(a.y1 - a.y0, b.y1 - b.y0);
-            if (std::abs(ay - by) > std::max(6, min_h / 2)) return ay < by;
-            return a.x0 < b.x0;
+            const int ay = a.y0 + a.y1;
+            const int by = b.y0 + b.y1;
+            if (ay != by) return ay < by;
+            if (a.x0 != b.x0) return a.x0 < b.x0;
+            return a.x1 < b.x1;
         });
 
-        std::vector<TextBox> merged;
+        struct TextLine {
+            int center_y = 0;
+            int min_h = 0;
+            std::vector<TextBox> items;
+        };
+        std::vector<TextLine> lines;
         for (const auto& box : boxes) {
+            const int cy = (box.y0 + box.y1) / 2;
+            const int bh = box.y1 - box.y0;
+            if (!lines.empty()) {
+                auto& line = lines.back();
+                const int thresh = std::max(6, std::min(line.min_h, bh) / 2);
+                if (std::abs(cy - line.center_y) <= thresh) {
+                    line.items.push_back(box);
+                    line.min_h = std::min(line.min_h, bh);
+                    continue;
+                }
+            }
+            lines.push_back({cy, bh, {box}});
+        }
+
+        std::vector<TextBox> ordered;
+        ordered.reserve(boxes.size());
+        for (auto& line : lines) {
+            std::sort(line.items.begin(), line.items.end(), [](const TextBox& a, const TextBox& b) {
+                if (a.x0 != b.x0) return a.x0 < b.x0;
+                return a.y0 < b.y0;
+            });
+            for (const auto& box : line.items) ordered.push_back(box);
+        }
+
+        std::vector<TextBox> merged;
+        for (const auto& box : ordered) {
             if (!merged.empty()) {
                 auto& prev = merged.back();
                 const int overlap_y = std::min(prev.y1, box.y1) - std::max(prev.y0, box.y0);

@@ -30,7 +30,8 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
     private const int BitmapRecognitionVersion = 8;
     private const int AssEffectsVersion = 2;
 
-    internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null, string? SourceIssue = null);
+    internal sealed record ScanRecord(string Fingerprint, TrackEdit[] Tracks, TrackIssue[]? Issues = null,
+        string? SourceIssue = null, JsonElement? TitleHistory = null, string? DiscPlaylist = null);
     internal sealed record TrackIssue(int Index, string? Codec, string Reason);
     internal sealed record TrackEdit(int Index, string Codec, string? Proposed, Language Language, AssEffects? Effect,
         bool Reused = false, string? Languages = null, bool BitmapInconclusive = false, int BitmapVersion = 0, int EffectsVersion = 0);
@@ -655,12 +656,14 @@ public sealed class ScanTask(ILibraryManager library, IMediaEncoder encoder, IMe
                     issueCount: 1, subtitleState: "issue", detail: "sourceChanged");
             return itemAnnounced;
         }
+        var discPlaylistName = disc is not null ? $"{disc.Playlist:D5}.mpls" : record?.DiscPlaylist;
         var history = edits.Concat(cached.Where(edit => !edits.Any(active => active.Index == edit.Index && active.Codec == edit.Codec)
             && !issues.Any(issue => issue.Index == edit.Index && issue.Codec == edit.Codec && issue.Reason != "bitmapDisabled")))
             .OrderBy(edit => edit.Index).ToArray();
         bool issuesChanged = !issues.SequenceEqual(record?.Issues ?? []);
-        if (dirty || issuesChanged)
-            await SaveRecord(recordPath, new(fingerprint, history, issues.ToArray()), ct).ConfigureAwait(false);
+        bool playlistChanged = discPlaylistName != record?.DiscPlaylist;
+        if (dirty || issuesChanged || playlistChanged)
+            await SaveRecord(recordPath, new(fingerprint, history, issues.ToArray(), null, record?.TitleHistory, discPlaylistName), ct).ConfigureAwait(false);
         if (episode is not null)
             for (int i = firstInspectedEdit; i < edits.Count; i++)
                 if (StreamsMatch(edits[i], rows)) episode.Observe(edits[i]);
