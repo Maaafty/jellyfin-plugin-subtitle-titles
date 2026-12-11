@@ -336,7 +336,16 @@ public sealed class PreviewController(
         catch (FileNotFoundException) { return NotFound(); }
         catch (DirectoryNotFoundException) { return NotFound(); }
         await using var opened = file;
-        var record = await JsonSerializer.DeserializeAsync<ScanTask.ScanRecord>(opened, cancellationToken: ct).ConfigureAwait(false);
+        ScanTask.ScanRecord? record;
+        try
+        {
+            record = await JsonSerializer.DeserializeAsync<ScanTask.ScanRecord>(opened, cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            // 缓存 JSON 损坏时返回故障态而非 500，与总览页「需关注」状态保持闭环。
+            record = new ScanTask.ScanRecord("", [], SourceIssue: "scanFailed");
+        }
         if (record is null) return NotFound();
         var streams = repository.GetMediaStreams(new MediaStreamQuery { ItemId = sourceId });
         var effective = ResolveEffectiveRecord(record, item.Path, streams, item.Path is not null && DiscVolume.IsDisc(item.Path));

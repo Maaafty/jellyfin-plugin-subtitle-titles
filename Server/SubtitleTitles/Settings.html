@@ -1981,7 +1981,7 @@
       };
 
       const connectSse = async () => {
-        if (!pageAlive || sseAbort) return;
+        if (!pageAlive || !page.isConnected || sseAbort) return;
         const controller = new AbortController();
         sseAbort = controller;
         renderIdleBar();
@@ -2024,8 +2024,9 @@
           if (!controller.signal.aborted) console.debug('SSE disconnected:', err);
         } finally {
           if (sseAbort === controller) sseAbort = null;
+          if (!pageAlive) return;
           renderIdleBar();
-          if (pageAlive) {
+          if (page.isConnected) {
             clearTimeout(sseReconnectTimer);
             sseReconnectTimer = setTimeout(() => { void connectSse(); }, 3000);
           }
@@ -2238,6 +2239,7 @@
           ApiClient.getPluginConfiguration(pluginId),
           ApiClient.getVirtualFolders()
         ]);
+        if (!pageAlive) return;
         config = cfg;
         // 服务端 LibraryIds 为带连字符的 Guid 字符串，虚拟目录 ItemId 为无连字符十六进制，需统一归一化比对。
         const selectedIds = new Set((cfg.LibraryIds || []).map(normId));
@@ -2259,13 +2261,18 @@
         settingsPanel.hidden = selectedIds.size > 0;
         loaded = true;
       } catch (err) {
+        if (!pageAlive) return;
         statusNode.textContent = t('loadFailed') + details(err);
         settingsPanel.hidden = false;
       } finally {
-        busy = false;
-        updateTopButtons();
+        if (pageAlive) {
+          busy = false;
+          updateTopButtons();
+        }
       }
+      if (!pageAlive) return;
       await refreshAll();
+      if (!pageAlive) return;
       void connectSse();
     });
   })();
